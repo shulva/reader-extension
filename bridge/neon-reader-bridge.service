@@ -1,0 +1,15 @@
+[Unit]
+Description=Neon Reader Local Bridge (Gemini 4 Neon via agy CLI)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/neon-reader-extension/bridge/server.py
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=NEON_BRIDGE_HOST=127.0.0.1
+Environment=NEON_BRIDGE_PORT=18765
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

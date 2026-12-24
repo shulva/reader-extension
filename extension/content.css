@@ -1,0 +1,87 @@
+/* Neon Reader — Host page bilingual translation styles (strictly scoped with .nr-*) */
+
+.nr-orig-content {
+  display: contents;
+}
+
+.nr-trans-block {
+  display: block;
+  margin-top: 0.42em;
+  margin-bottom: 0.12em;
+  padding: 0.25em 0 0.25em 0.72em;
+  border-left: 2.5px solid rgba(79, 140, 255, 0.55);
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  font-weight: 400;
+  line-height: 1.65;
+  color: inherit;
+  opacity: 0.92;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+h1 .nr-trans-block,
+h2 .nr-trans-block,
+h3 .nr-trans-block,
+h4 .nr-trans-block,
+h5 .nr-trans-block,
+h6 .nr-trans-block {
+  font-weight: 600;
+  line-height: 1.4;
+  border-left-width: 3px;
+}
+
+td .nr-trans-block,
+th .nr-trans-block {
+  margin-top: 0.28em;
+  padding-left: 0.5em;
+  border-left-width: 2px;
+}
+
+.nr-trans-block.nr-loading {
+  opacity: 0.6;
+  font-size: 0.92em;
+  border-left-color: rgba(124, 92, 255, 0.5);
+  animation: nr-pulse 1.3s ease-in-out infinite;
+}
+
+.nr-trans-block.nr-error {
+  border-left-color: #ef4444;
+  color: #ef4444;
+  font-size: 0.88em;
+}
+
+@keyframes nr-pulse {
+  0%, 100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 0.8;
+  }
+}
+
+/* Mode 1: Original English only (hide translations instantly) */
+html.nr-mode-en .nr-trans-block {
+  display: none !important;
+}
+
+/* Mode 2: Bilingual (show both original and translation) */
+html.nr-mode-bilingual .nr-orig-content {
+  display: contents;
+}
+
+html.nr-mode-bilingual .nr-trans-block {
+  display: block;
+}
+
+/* Mode 3: Chinese translation only (hide original English text, elevate Chinese block) */
+html.nr-mode-zh .nr-orig-content {
+  display: none !important;
+}
+
+html.nr-mode-zh .nr-trans-block {
+  display: block;
+  margin-top: 0;
+  padding-left: 0;
+  border-left: none;
+  opacity: 1;
+}
