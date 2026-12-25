@@ -56,14 +56,15 @@ body {
 }
 
 .brand-dot::after {
-  content: "N";
+  content: "AI";
   position: absolute;
   inset: 0;
   display: grid;
   place-items: center;
   font-weight: 700;
   color: #fff;
-  font-size: 15px;
+  font-size: 13px;
+  letter-spacing: -0.3px;
 }
 
 .brand-title {
@@ -122,6 +123,13 @@ body {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.section-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .section-label {

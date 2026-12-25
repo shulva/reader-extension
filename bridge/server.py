@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """
-Neon Reader Local Bridge Server
-Exposes a localhost-only HTTP/SSE API backed by the local Antigravity CLI (`agy`)
-using Gemini 4 Neon models, with zero third-party Python dependencies.
+AI Reader Local Bridge Server
+Exposes a localhost-only HTTP/SSE API backed by:
+  - Local Antigravity CLI (`agy`) — Gemini, Claude, etc.
+  - Local Codex CLI (`codex`) — GPT models (native text + image support)
+Zero third-party Python dependencies.
 """
 
 from __future__ import annotations
@@ -26,27 +28,45 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-HOST = os.environ.get("NEON_BRIDGE_HOST", "127.0.0.1")
-PORT = int(os.environ.get("NEON_BRIDGE_PORT", "18765"))
-MAX_CONCURRENT_AGY = int(os.environ.get("NEON_BRIDGE_CONCURRENCY", "4"))
-AGY_TIMEOUT_SECS = int(os.environ.get("NEON_BRIDGE_TIMEOUT", "180"))
-AGY_CWD = os.environ.get("NEON_BRIDGE_AGY_CWD", "/tmp/neon-reader-agy-cwd")
+HOST = os.environ.get("AI_READER_HOST") or os.environ.get("NEON_BRIDGE_HOST", "127.0.0.1")
+PORT = int(os.environ.get("AI_READER_PORT") or os.environ.get("NEON_BRIDGE_PORT", "18765"))
+MAX_CONCURRENT_AGY = int(os.environ.get("AI_READER_CONCURRENCY") or os.environ.get("NEON_BRIDGE_CONCURRENCY", "4"))
+AGY_TIMEOUT_SECS = int(os.environ.get("AI_READER_TIMEOUT") or os.environ.get("NEON_BRIDGE_TIMEOUT", "180"))
+AGY_CWD = os.environ.get("AI_READER_CWD") or os.environ.get("NEON_BRIDGE_AGY_CWD", "/tmp/neon-reader-agy-cwd")
 IMAGE_CACHE_DIR = os.path.join(AGY_CWD, "images")
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
 IMAGE_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{4,80}$")
 DATA_URL_RE = re.compile(r"^data:(image/[a-zA-Z0-9.+-]+);base64,(.+)$", re.DOTALL)
+SAFE_MODEL_RE = re.compile(r"^[a-zA-Z0-9._:@/-]{1,96}$")
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 
-ALLOWED_MODELS = {
-    "gemini-4-neon-low",
-    "gemini-4-neon-medium",
-    "gemini-4-neon-high",
-    "gemini-4-neon-xhigh",
+GPT_EFFORT_MAP = {
+    "gpt-low": "low",
+    "gpt-medium": "medium",
+    "gpt-high": "high",
+    "gpt-xhigh": "xhigh",
 }
-DEFAULT_TRANSLATE_MODEL = "gemini-4-neon-low"
-DEFAULT_EXPLAIN_MODEL = "gemini-4-neon-medium"
+VALID_CODEX_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
+
+FALLBACK_AGY_MODELS: list[tuple[str, str]] = [
+    ("gemini-4-neon-low", "Gemini Neon (Low)"),
+    ("gemini-4-neon-medium", "Gemini Neon (Medium)"),
+    ("gemini-4-neon-high", "Gemini Neon (High)"),
+    ("gemini-4-carbon-low", "Gemini Carbon (Low)"),
+    ("gemini-4-carbon-medium", "Gemini Carbon (Medium)"),
+    ("gemini-4-carbon-high", "Gemini Carbon (High)"),
+    ("gemini-helium-medium", "Gemini Helium (Medium)"),
+    ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
+    ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
+]
+
+DEFAULT_TRANSLATE_MODEL = "agy:gemini-4-neon-low"
+DEFAULT_EXPLAIN_MODEL = "agy:gemini-4-neon-medium"
 
 ITEM_MARKER_RE = re.compile(r"<<<ITEM:([^>\r\n]+)>>>")
 END_MARKER = "<<<END>>>"
+CODEX_MODEL_LINE_RE = re.compile(r'^\s*model\s*=\s*"([^"]+)"')
+AGY_MODEL_LINE_RE = re.compile(r"^([a-zA-Z0-9][a-zA-Z0-9._-]{2,64})(?:\t+|\s{2,})(.+?)\s*$")
 
 
 def find_agy_binary() -> str | None:
@@ -60,6 +80,327 @@ def find_agy_binary() -> str | None:
     if home_bin.is_file() and os.access(home_bin, os.X_OK):
         return str(home_bin)
     return None
+
+
+def find_codex_binary() -> str | None:
+    env_path = os.environ.get("CODEX_BIN")
+    if env_path and os.path.isfile(env_path) and os.access(env_path, os.X_OK):
+        return env_path
+    found = shutil.which("codex")
+    if found:
+        return found
+    home_bin = Path.home() / ".local" / "bin" / "codex"
+    if home_bin.is_file() and os.access(home_bin, os.X_OK):
+        return str(home_bin)
+    return None
+
+
+def detect_codex_default_model() -> str:
+    env_model = (os.environ.get("AI_READER_GPT_MODEL") or os.environ.get("NEON_BRIDGE_GPT_MODEL") or "").strip()
+    if env_model:
+        return env_model
+    codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+    cfg = codex_home / "config.toml"
+    if cfg.is_file():
+        try:
+            with cfg.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    stripped = line.strip()
+                    if stripped.startswith("["):
+                        break
+                    m = CODEX_MODEL_LINE_RE.match(line)
+                    if m:
+                        return m.group(1).strip()
+        except OSError:
+            pass
+    return "gpt-6.3-astra"
+
+
+_CATALOG_LOCK = threading.Lock()
+_AGY_MODELS_CACHE: list[dict[str, str]] | None = None
+_AGY_MODELS_CACHE_TS = 0.0
+_AGY_MODELS_FETCHING = False
+
+
+def _discover_agy_models_sync() -> list[dict[str, str]]:
+    agy_bin = find_agy_binary()
+    if not agy_bin:
+        return []
+    env = os.environ.copy()
+    local_bin = str(Path.home() / ".local" / "bin")
+    if local_bin not in env.get("PATH", ""):
+        env["PATH"] = f"{local_bin}:{env.get('PATH', '')}"
+    try:
+        res = subprocess.run(
+            [agy_bin, "models"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            env=env,
+        )
+        if res.returncode != 0:
+            return []
+        found: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for raw_line in res.stdout.splitlines():
+            # Strip ANSI escape codes & carriage-return spinner prefix
+            clean = ANSI_ESCAPE_RE.sub("", raw_line.split("\r")[-1]).strip()
+            if not clean:
+                continue
+            m = AGY_MODEL_LINE_RE.match(clean)
+            if not m:
+                continue
+            model_id = m.group(1).strip()
+            label = m.group(2).strip()
+            if model_id in seen:
+                continue
+            seen.add(model_id)
+            found.append(
+                {
+                    "id": f"agy:{model_id}",
+                    "backend": "agy",
+                    "model": model_id,
+                    "label": label,
+                }
+            )
+        return found
+    except Exception:
+        return []
+
+
+def _refresh_agy_models_async() -> None:
+    global _AGY_MODELS_CACHE, _AGY_MODELS_CACHE_TS, _AGY_MODELS_FETCHING
+    with _CATALOG_LOCK:
+        if _AGY_MODELS_FETCHING:
+            return
+        _AGY_MODELS_FETCHING = True
+
+    def _worker() -> None:
+        global _AGY_MODELS_CACHE, _AGY_MODELS_CACHE_TS, _AGY_MODELS_FETCHING
+        try:
+            models = _discover_agy_models_sync()
+            if models:
+                with _CATALOG_LOCK:
+                    _AGY_MODELS_CACHE = models
+                    _AGY_MODELS_CACHE_TS = time.monotonic()
+        finally:
+            with _CATALOG_LOCK:
+                _AGY_MODELS_FETCHING = False
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def list_agy_models(allow_blocking: bool = False) -> list[dict[str, str]]:
+    global _AGY_MODELS_CACHE, _AGY_MODELS_CACHE_TS
+    if not find_agy_binary():
+        return []
+    now = time.monotonic()
+    with _CATALOG_LOCK:
+        cached = list(_AGY_MODELS_CACHE) if _AGY_MODELS_CACHE else None
+        stale = (now - _AGY_MODELS_CACHE_TS) > 300
+    if cached is not None:
+        if stale:
+            _refresh_agy_models_async()
+        return cached
+    if allow_blocking:
+        models = _discover_agy_models_sync()
+        if models:
+            with _CATALOG_LOCK:
+                _AGY_MODELS_CACHE = models
+                _AGY_MODELS_CACHE_TS = time.monotonic()
+            return list(models)
+    else:
+        _refresh_agy_models_async()
+    return [
+        {"id": f"agy:{mid}", "backend": "agy", "model": mid, "label": label}
+        for mid, label in FALLBACK_AGY_MODELS
+    ]
+
+
+def list_codex_models() -> list[dict[str, str]]:
+    if not find_codex_binary():
+        return []
+    default_slug = detect_codex_default_model()
+    codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+    cache_file = codex_home / "models_cache.json"
+
+    raw_models: list[dict[str, Any]] = []
+    if cache_file.is_file():
+        try:
+            parsed = json.loads(cache_file.read_text(encoding="utf-8", errors="replace"))
+            items = parsed.get("models") if isinstance(parsed, dict) else parsed
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("visibility") != "list":
+                        continue
+                    slug = str(item.get("slug") or item.get("id") or "").strip()
+                    if not slug:
+                        continue
+                    display = str(item.get("display_name") or slug).strip()
+                    default_effort = str(item.get("default_reasoning_level") or "medium").strip().lower()
+                    if default_effort not in VALID_CODEX_EFFORTS:
+                        default_effort = "medium"
+                    supported = [
+                        str(r.get("effort", "")).strip().lower()
+                        for r in (item.get("supported_reasoning_levels") or [])
+                        if isinstance(r, dict)
+                    ]
+                    raw_models.append(
+                        {
+                            "slug": slug,
+                            "display": display,
+                            "default_effort": default_effort,
+                            "supported": supported,
+                        }
+                    )
+        except Exception:
+            pass
+
+    # Ensure configured default model is present and placed first
+    if not any(m["slug"] == default_slug for m in raw_models):
+        raw_models.insert(
+            0,
+            {
+                "slug": default_slug,
+                "display": default_slug,
+                "default_effort": "medium",
+                "supported": ["low", "medium", "high"],
+            },
+        )
+    else:
+        raw_models.sort(key=lambda m: 0 if m["slug"] == default_slug else 1)
+
+    effort_labels = {"low": "Low · 快速", "medium": "Medium · 均衡", "high": "High · 深度"}
+    entries: list[dict[str, str]] = []
+    for idx, m in enumerate(raw_models):
+        slug = m["slug"]
+        display = m["display"]
+        supported = m["supported"] or ["low", "medium", "high"]
+        # Top 3 models expose Low / Medium / High; remaining models expose their default effort
+        if idx < 3:
+            efforts = [e for e in ("low", "medium", "high") if e in supported] or [m["default_effort"]]
+        else:
+            efforts = [m["default_effort"]]
+        for eff in efforts:
+            eff_tag = effort_labels.get(eff, eff.capitalize())
+            entries.append(
+                {
+                    "id": f"codex:{slug}@{eff}",
+                    "backend": "codex",
+                    "model": slug,
+                    "effort": eff,
+                    "label": f"{display} ({eff_tag})",
+                }
+            )
+    return entries
+
+
+def get_model_catalog(allow_blocking: bool = False) -> dict[str, Any]:
+    agy_models = list_agy_models(allow_blocking=allow_blocking)
+    codex_models = list_codex_models()
+    groups = []
+    if agy_models:
+        groups.append({"backend": "agy", "label": "Antigravity (agy)", "models": agy_models})
+    if codex_models:
+        groups.append({"backend": "codex", "label": "Codex (GPT)", "models": codex_models})
+    return {
+        "groups": groups,
+        "agy_count": len(agy_models),
+        "codex_count": len(codex_models),
+    }
+
+
+def resolve_backend_and_model(
+    raw_model: Any,
+    default_model: str,
+    raw_backend: Any = None,
+    default_gpt_effort: str = "medium",
+) -> tuple[str, str, str, str]:
+    """
+    Resolve arbitrary user-selected model spec to (canonical_id, backend, actual_model, effort).
+    Supports:
+      - "agy:<model_id>" (e.g. "agy:claude-sonnet-5-5-medium", "agy:gemini-4-neon-low")
+      - "codex:<slug>@<effort>" (e.g. "codex:gpt-6.3-astra@high", "codex:gpt-6.2-sol@low")
+      - "codex:<slug>" (uses default_gpt_effort)
+      - Legacy aliases: "gpt-low", "gpt-medium", "gpt-high", "gpt-xhigh", "gemini-4-neon-low", etc.
+      - Bare model slugs like "gpt-6.2-sol" or "claude-opus-5-5-medium"
+    """
+    backend_hint = str(raw_backend or "").strip().lower()
+    spec = str(raw_model or "").strip()
+    if spec and not SAFE_MODEL_RE.match(spec):
+        spec = ""
+
+    default_gpt_slug = detect_codex_default_model()
+
+    def _parse_codex_part(part: str) -> tuple[str, str]:
+        if "@" in part:
+            slug, eff = part.rsplit("@", 1)
+            slug = slug.strip() or default_gpt_slug
+            eff = eff.strip().lower()
+            if eff not in VALID_CODEX_EFFORTS:
+                eff = default_gpt_effort
+            return slug, eff
+        if part in GPT_EFFORT_MAP:
+            return default_gpt_slug, GPT_EFFORT_MAP[part]
+        return (part or default_gpt_slug), default_gpt_effort
+
+    # Explicit backend prefix in model ID takes precedence unless overridden by force_backend
+    if backend_hint in ("codex", "gpt"):
+        if spec.startswith("codex:"):
+            slug, eff = _parse_codex_part(spec[6:])
+        elif spec.startswith("agy:"):
+            slug, eff = default_gpt_slug, default_gpt_effort
+            for e in ("low", "medium", "high", "xhigh"):
+                if spec.endswith(f"-{e}"):
+                    eff = e
+                    break
+        elif spec in GPT_EFFORT_MAP:
+            slug, eff = default_gpt_slug, GPT_EFFORT_MAP[spec]
+        elif spec.startswith("gpt-") or spec.startswith("o1") or spec.startswith("o3") or spec.startswith("o4"):
+            slug, eff = _parse_codex_part(spec)
+        else:
+            eff = default_gpt_effort
+            for e in ("low", "medium", "high", "xhigh"):
+                if spec.endswith(f"-{e}"):
+                    eff = e
+                    break
+            slug = default_gpt_slug
+        return f"codex:{slug}@{eff}", "codex", slug, eff
+
+    if backend_hint in ("agy", "antigravity", "gemini", "neon"):
+        if spec.startswith("agy:"):
+            mid = spec[4:].strip()
+        elif spec and not spec.startswith("codex:") and spec not in GPT_EFFORT_MAP and not spec.startswith("gpt-"):
+            mid = spec
+        else:
+            mid = default_model[4:] if default_model.startswith("agy:") else default_model
+        return f"agy:{mid}", "agy", mid, ""
+
+    # No explicit backend override: infer from model string
+    if not spec:
+        spec = default_model
+
+    if spec.startswith("codex:"):
+        slug, eff = _parse_codex_part(spec[6:])
+        return f"codex:{slug}@{eff}", "codex", slug, eff
+
+    if spec.startswith("agy:"):
+        mid = spec[4:].strip()
+        return f"agy:{mid}", "agy", mid, ""
+
+    if spec in GPT_EFFORT_MAP:
+        eff = GPT_EFFORT_MAP[spec]
+        return f"codex:{default_gpt_slug}@{eff}", "codex", default_gpt_slug, eff
+
+    if spec.startswith("gpt-") or "@" in spec:
+        slug, eff = _parse_codex_part(spec)
+        return f"codex:{slug}@{eff}", "codex", slug, eff
+
+    return f"agy:{spec}", "agy", spec, ""
 
 
 class LRUCache:
@@ -338,6 +679,7 @@ def build_explain_image_prompt(
     page_url: str = "",
     history: list[dict[str, str]] | None = None,
     question: str = "",
+    attached_directly: bool = False,
 ) -> str:
     meta_parts = []
     if page_title.strip():
@@ -351,6 +693,22 @@ def build_explain_image_prompt(
     if context.strip():
         meta_parts.append(f"- 周边上下文：\n> {context.strip()[:1200]}")
     meta_block = "\n".join(meta_parts)
+
+    if attached_directly:
+        tool_instruction = (
+            "IMPORTANT: Do NOT call any tools, do NOT inspect files, do NOT run commands. "
+            "The target image is already attached directly to this message. "
+            "Respond directly in clear Simplified Chinese Markdown.\n\n"
+        )
+        image_loc_line = ""
+        inspect_hint = "请直接仔细观察随消息附带的图片"
+    else:
+        tool_instruction = (
+            f"IMPORTANT: Call ONLY `read_file` on `{image_path}` to inspect the image (do NOT call any other tools, "
+            "do NOT inspect other files, do NOT run commands). Respond directly in clear Simplified Chinese Markdown.\n\n"
+        )
+        image_loc_line = f"- 图片本地路径：`{image_path}`\n"
+        inspect_hint = "请先调用 `read_file` 仔细观察图片"
 
     if question.strip():
         max_turn_chars = 3000
@@ -372,23 +730,21 @@ def build_explain_image_prompt(
         selected_turns.reverse()
         hist_block = "\n\n".join(selected_turns)
         return (
-            f"IMPORTANT: Call ONLY `read_file` on `{image_path}` to inspect the image (do NOT call any other tools, "
-            "do NOT inspect other files, do NOT run commands). Respond directly in clear Simplified Chinese Markdown.\n\n"
+            f"{tool_instruction}"
             "你是一位资深的计算机与 AI 技术专家，正在针对用户阅读技术文章时选中的图片/图表进行追问解答。\n"
-            f"- 图片本地路径：`{image_path}`\n"
+            f"{image_loc_line}"
             f"{meta_block}\n\n"
             f"此前的讲解与对话记录：\n{hist_block}\n\n"
             f"用户新的追问：{question.strip()}\n\n"
-            "请先通过 `read_file` 仔细查看该图片中的坐标、文字、曲线、结构或数值，再结合上下文直接、深入浅出、准确地用中文 Markdown 回答用户的追问。"
+            f"{inspect_hint}中的坐标、文字、曲线、结构或数值，再结合上下文直接、深入浅出、准确地用中文 Markdown 回答用户的追问。"
         )
 
     return (
-        f"IMPORTANT: Call ONLY `read_file` on `{image_path}` to inspect the image (do NOT call any other tools, "
-        "do NOT inspect other files, do NOT run commands). Respond directly in clear Simplified Chinese Markdown.\n\n"
+        f"{tool_instruction}"
         "你是一位资深的计算机与 AI 技术专家。用户在阅读英文技术文章或论文时选中了一张图片/图表，希望你帮他彻底看懂这张图。\n"
-        f"- 图片本地路径：`{image_path}`\n"
+        f"{image_loc_line}"
         f"{meta_block}\n\n"
-        "请先调用 `read_file` 仔细观察图片里的每一个细节（坐标轴、单位、图例、关键数字、架构模块、箭头流向、公式等），然后用简洁、清晰、信息密度高的中文 Markdown 按以下结构讲解：\n"
+        f"{inspect_hint}里的每一个细节（坐标轴、单位、图例、关键数字、架构模块、箭头流向、公式等），然后用简洁、清晰、信息密度高的中文 Markdown 按以下结构讲解：\n"
         "### 1. 一句话看懂这张图\n"
         "点明这是一张什么图（如架构图、Benchmark 折线图、数据流图、公式推导等）以及它最核心的结论。\n\n"
         "### 2. 图表元素与核心内容拆解\n"
@@ -544,6 +900,219 @@ def iter_agy_stream(proc: subprocess.Popen[str], heartbeat_secs: float = 5.0):
         raise RuntimeError(stderr_text or "模型未返回任何内容，请重试。")
 
 
+def spawn_codex_stream(
+    prompt: str,
+    codex_model: str,
+    effort: str = "medium",
+    image_path: str | None = None,
+) -> subprocess.Popen[str]:
+    codex_bin = find_codex_binary()
+    if not codex_bin:
+        raise RuntimeError("未找到 `codex` 命令，请确认 Codex CLI 已安装并在 PATH 中。")
+
+    os.makedirs(AGY_CWD, exist_ok=True)
+    gpt_model = codex_model or detect_codex_default_model()
+    eff = effort if effort in VALID_CODEX_EFFORTS else "medium"
+
+    cmd = [
+        codex_bin,
+        "exec",
+        "--ephemeral",
+        "--skip-git-repo-check",
+        "--ignore-user-config",
+        "--no-subagents",
+        "-s",
+        "read-only",
+        "-C",
+        AGY_CWD,
+        "-c",
+        'approval_policy="never"',
+        "-m",
+        gpt_model,
+        "-c",
+        f'model_reasoning_effort="{eff}"',
+        "--json",
+    ]
+    if image_path:
+        cmd.extend(["-i", image_path])
+    cmd.append("-")
+
+    env = os.environ.copy()
+    local_bin = str(Path.home() / ".local" / "bin")
+    if local_bin not in env.get("PATH", ""):
+        env["PATH"] = f"{local_bin}:{env.get('PATH', '')}"
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=AGY_CWD,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        env=env,
+    )
+
+    def _feed_stdin() -> None:
+        if proc.stdin is None:
+            return
+        try:
+            proc.stdin.write(prompt)
+            proc.stdin.flush()
+        except Exception:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+
+    threading.Thread(target=_feed_stdin, daemon=True).start()
+    return proc
+
+
+def iter_codex_stream(proc: subprocess.Popen[str], heartbeat_secs: float = 5.0):
+    """
+    Yield ("delta", text) or ("ping", elapsed_secs) from `codex exec --json`.
+    Enforces AGY_TIMEOUT_SECS and drains stderr in a background thread.
+    """
+    assert proc.stdout is not None
+    t0 = time.monotonic()
+    saw_delta = False
+    error_msg = ""
+    fallback_messages: list[str] = []
+
+    line_queue: queue.Queue[str | None] = queue.Queue()
+    stderr_chunks: list[str] = []
+
+    def _read_stdout() -> None:
+        assert proc.stdout is not None
+        try:
+            for raw_line in proc.stdout:
+                line_queue.put(raw_line)
+        except Exception:
+            pass
+        finally:
+            line_queue.put(None)
+
+    def _read_stderr() -> None:
+        if proc.stderr is None:
+            return
+        total = 0
+        try:
+            for chunk in iter(lambda: proc.stderr.read(4096), ""):
+                if total < 16384:
+                    stderr_chunks.append(chunk)
+                    total += len(chunk)
+        except Exception:
+            pass
+
+    t_out = threading.Thread(target=_read_stdout, daemon=True)
+    t_err = threading.Thread(target=_read_stderr, daemon=True)
+    t_out.start()
+    t_err.start()
+
+    last_activity = t0
+    while True:
+        elapsed_now = time.monotonic() - t0
+        if elapsed_now > AGY_TIMEOUT_SECS:
+            terminate_proc(proc)
+            raise RuntimeError(f"GPT (codex) 请求超过 {AGY_TIMEOUT_SECS}s 超时，请重试。")
+
+        try:
+            raw_line = line_queue.get(timeout=heartbeat_secs)
+        except queue.Empty:
+            now = time.monotonic()
+            last_activity = now
+            yield ("ping", round(now - t0, 1))
+            continue
+
+        if raw_line is None:
+            break
+
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+
+        ev_type = obj.get("type", "")
+        if ev_type in ("item.delta", "agent_message.delta", "response.output_text.delta"):
+            delta = obj.get("delta") or obj.get("text") or ""
+            if delta:
+                saw_delta = True
+                last_activity = time.monotonic()
+                yield ("delta", str(delta))
+        elif ev_type == "item.completed":
+            item = obj.get("item") or {}
+            if item.get("type") == "agent_message":
+                text = str(item.get("text") or "")
+                phase = str(item.get("phase") or "")
+                if text:
+                    if not saw_delta:
+                        if phase == "final_answer" or not phase:
+                            saw_delta = True
+                            last_activity = time.monotonic()
+                            yield ("delta", text)
+                        else:
+                            fallback_messages.append(text)
+        elif ev_type in ("error", "turn.failed"):
+            err = obj.get("error") or obj.get("message") or obj
+            if isinstance(err, dict):
+                error_msg = str(err.get("message") or err)
+            else:
+                error_msg = str(err)
+        else:
+            now = time.monotonic()
+            if now - last_activity >= heartbeat_secs:
+                last_activity = now
+                yield ("ping", round(now - t0, 1))
+
+    t_out.join(timeout=2)
+    t_err.join(timeout=2)
+    stderr_text = "".join(stderr_chunks).strip()
+
+    try:
+        rc = proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        terminate_proc(proc)
+        rc = -1
+
+    if error_msg:
+        raise RuntimeError(error_msg)
+    if not saw_delta and fallback_messages:
+        saw_delta = True
+        yield ("delta", fallback_messages[-1])
+    if rc != 0 and not saw_delta:
+        raise RuntimeError(stderr_text or f"codex exited with code {rc}")
+    if not saw_delta:
+        raise RuntimeError(stderr_text or "GPT (codex) 未返回任何内容，请重试。")
+
+
+def spawn_model_stream(
+    prompt: str,
+    backend: str,
+    actual_model: str,
+    effort: str = "medium",
+    image_path: str | None = None,
+) -> subprocess.Popen[str]:
+    """Spawn either `codex` or `agy` for the resolved backend & model."""
+    if backend == "codex":
+        return spawn_codex_stream(prompt, actual_model, effort=effort, image_path=image_path)
+    return spawn_agy_stream(prompt, actual_model)
+
+
+def iter_model_stream(backend: str, proc: subprocess.Popen[str], heartbeat_secs: float = 5.0):
+    if backend == "codex":
+        yield from iter_codex_stream(proc, heartbeat_secs=heartbeat_secs)
+    else:
+        yield from iter_agy_stream(proc, heartbeat_secs=heartbeat_secs)
+
+
 def terminate_proc(proc: subprocess.Popen[str] | None) -> None:
     if proc is None or proc.poll() is not None:
         return
@@ -680,18 +1249,37 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.path == "/health":
             agy_bin = find_agy_binary()
+            codex_bin = find_codex_binary()
+            gpt_model = detect_codex_default_model()
+            catalog = get_model_catalog(allow_blocking=False)
             self._send_json(
                 HTTPStatus.OK,
                 {
-                    "ok": bool(agy_bin),
+                    "ok": bool(agy_bin or codex_bin),
+                    "name": "AI Reader Local Bridge",
                     "agy_path": agy_bin,
-                    "models": sorted(ALLOWED_MODELS),
+                    "codex_path": codex_bin,
+                    "gpt_model": gpt_model,
+                    "backends": {
+                        "agy": bool(agy_bin),
+                        "codex": bool(codex_bin),
+                    },
+                    "model_catalog": catalog,
                     "default_translate_model": DEFAULT_TRANSLATE_MODEL,
                     "default_explain_model": DEFAULT_EXPLAIN_MODEL,
                     "cache_size": len(TRANSLATION_CACHE),
-                    "version": "1.0.0",
+                    "version": "2.0.0",
                 },
             )
+            return
+        if self.path in ("/api/models", "/api/models?refresh=1"):
+            refresh = self.path.endswith("refresh=1")
+            if refresh:
+                global _AGY_MODELS_CACHE_TS
+                with _CATALOG_LOCK:
+                    _AGY_MODELS_CACHE_TS = 0.0
+            catalog = get_model_catalog(allow_blocking=True)
+            self._send_json(HTTPStatus.OK, {"ok": True, "model_catalog": catalog})
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
@@ -704,16 +1292,26 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._handle_explain_stream()
         elif self.path == "/api/explain-image":
             self._handle_explain_image_stream()
+        elif self.path == "/api/gpt/translate-stream":
+            self._handle_translate_stream(force_backend="codex")
+        elif self.path == "/api/gpt/translate":
+            self._handle_translate_json(force_backend="codex")
+        elif self.path == "/api/gpt/explain":
+            self._handle_explain_stream(force_backend="codex")
+        elif self.path == "/api/gpt/explain-image":
+            self._handle_explain_image_stream(force_backend="codex")
+        elif self.path == "/api/agy/translate-stream":
+            self._handle_translate_stream(force_backend="agy")
+        elif self.path == "/api/agy/translate":
+            self._handle_translate_json(force_backend="agy")
+        elif self.path == "/api/agy/explain":
+            self._handle_explain_stream(force_backend="agy")
+        elif self.path == "/api/agy/explain-image":
+            self._handle_explain_image_stream(force_backend="agy")
         else:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
-    def _validate_model(self, raw_model: Any, default_model: str) -> str:
-        model = str(raw_model or default_model).strip()
-        if model not in ALLOWED_MODELS:
-            return default_model
-        return model
-
-    def _handle_translate_stream(self) -> None:
+    def _handle_translate_stream(self, force_backend: str = "") -> None:
         try:
             body = self._read_json_body()
         except Exception as e:
@@ -725,7 +1323,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "`items` must be a non-empty list"})
             return
 
-        model = self._validate_model(body.get("model"), DEFAULT_TRANSLATE_MODEL)
+        model, backend, actual_model, effort = resolve_backend_and_model(
+            body.get("model"),
+            DEFAULT_TRANSLATE_MODEL,
+            raw_backend=force_backend or body.get("backend"),
+            default_gpt_effort="low",
+        )
         page_title = str(body.get("pageTitle") or "")
 
         self._start_sse()
@@ -757,8 +1360,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
                 with AGY_SEMAPHORE:
                     try:
-                        proc = spawn_agy_stream(prompt, model)
-                        for ev_type, payload in iter_agy_stream(proc):
+                        proc = spawn_model_stream(prompt, backend, actual_model, effort=effort)
+                        for ev_type, payload in iter_model_stream(backend, proc):
                             if ev_type == "ping":
                                 self._send_sse_event("ping", {"elapsed": payload})
                                 continue
@@ -789,7 +1392,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
             self._send_sse_event(
                 "done",
-                {"translated": emitted_count, "duration": round(time.monotonic() - t0, 2), "model": model},
+                {"translated": emitted_count, "duration": round(time.monotonic() - t0, 2), "model": model, "backend": backend},
             )
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
@@ -799,7 +1402,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-    def _handle_translate_json(self) -> None:
+    def _handle_translate_json(self, force_backend: str = "") -> None:
         try:
             body = self._read_json_body()
         except Exception as e:
@@ -811,7 +1414,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "`items` must be a non-empty list"})
             return
 
-        model = self._validate_model(body.get("model"), DEFAULT_TRANSLATE_MODEL)
+        model, backend, actual_model, effort = resolve_backend_and_model(
+            body.get("model"),
+            DEFAULT_TRANSLATE_MODEL,
+            raw_backend=force_backend or body.get("backend"),
+            default_gpt_effort="low",
+        )
         page_title = str(body.get("pageTitle") or "")
         t0 = time.monotonic()
 
@@ -838,8 +1446,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
             raw_accum = []
             try:
                 with AGY_SEMAPHORE:
-                    proc = spawn_agy_stream(prompt, model)
-                    for ev_type, payload in iter_agy_stream(proc):
+                    proc = spawn_model_stream(prompt, backend, actual_model, effort=effort)
+                    for ev_type, payload in iter_model_stream(backend, proc):
                         if ev_type != "delta":
                             continue
                         delta = str(payload)
@@ -869,11 +1477,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
             {
                 "translations": translations,
                 "model": model,
+                "backend": backend,
                 "duration": round(time.monotonic() - t0, 2),
             },
         )
 
-    def _handle_explain_stream(self) -> None:
+    def _handle_explain_stream(self, force_backend: str = "") -> None:
         try:
             body = self._read_json_body()
         except Exception as e:
@@ -890,7 +1499,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
         page_url = str(body.get("pageUrl") or "")
         history = body.get("history") if isinstance(body.get("history"), list) else []
         question = str(body.get("question") or "")
-        model = self._validate_model(body.get("model"), DEFAULT_EXPLAIN_MODEL)
+        model, backend, actual_model, effort = resolve_backend_and_model(
+            body.get("model"),
+            DEFAULT_EXPLAIN_MODEL,
+            raw_backend=force_backend or body.get("backend"),
+            default_gpt_effort="medium",
+        )
 
         prompt = build_explain_prompt(
             term=term,
@@ -907,10 +1521,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
         chunks: list[str] = []
 
         try:
-            self._send_sse_event("meta", {"term": term, "model": model})
+            self._send_sse_event("meta", {"term": term, "model": model, "backend": backend})
             with AGY_SEMAPHORE:
-                proc = spawn_agy_stream(prompt, model)
-                for ev_type, payload in iter_agy_stream(proc):
+                proc = spawn_model_stream(prompt, backend, actual_model, effort=effort)
+                for ev_type, payload in iter_model_stream(backend, proc):
                     if ev_type == "ping":
                         self._send_sse_event("ping", {"elapsed": payload})
                         continue
@@ -923,14 +1537,23 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 {
                     "fullText": "".join(chunks),
                     "model": model,
+                    "backend": backend,
                     "duration": duration,
                 },
             )
-            self.log_message("explain done term=%r model=%s turns=%d chars=%d duration=%.2fs", term, model, len(history), len("".join(chunks)), duration)
+            self.log_message(
+                "explain done term=%r backend=%s model=%s turns=%d chars=%d duration=%.2fs",
+                term,
+                backend,
+                model,
+                len(history),
+                len("".join(chunks)),
+                duration,
+            )
         except (BrokenPipeError, ConnectionResetError, OSError):
-            self.log_message("explain client disconnected term=%r elapsed=%.2fs", term, time.monotonic() - t0)
+            self.log_message("explain client disconnected term=%r backend=%s elapsed=%.2fs", term, backend, time.monotonic() - t0)
         except Exception as e:
-            self.log_message("explain error term=%r err=%s", term, e)
+            self.log_message("explain error term=%r backend=%s err=%s", term, backend, e)
             try:
                 self._send_sse_event("error", {"error": str(e)})
             except Exception:
@@ -938,7 +1561,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         finally:
             terminate_proc(proc)
 
-    def _handle_explain_image_stream(self) -> None:
+    def _handle_explain_image_stream(self, force_backend: str = "") -> None:
         try:
             body = self._read_json_body()
         except Exception as e:
@@ -956,7 +1579,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
         page_url = str(body.get("pageUrl") or "")
         history = body.get("history") if isinstance(body.get("history"), list) else []
         question = str(body.get("question") or "")
-        model = self._validate_model(body.get("model"), DEFAULT_EXPLAIN_MODEL)
+        model, backend, actual_model, effort = resolve_backend_and_model(
+            body.get("model"),
+            DEFAULT_EXPLAIN_MODEL,
+            raw_backend=force_backend or body.get("backend"),
+            default_gpt_effort="medium",
+        )
 
         try:
             image_id, image_path = resolve_or_store_image(
@@ -970,6 +1598,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
             return
 
+        use_codex = backend == "codex"
         prompt = build_explain_image_prompt(
             image_path=image_path,
             title=title,
@@ -979,6 +1608,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             page_url=page_url,
             history=history,
             question=question,
+            attached_directly=use_codex,
         )
 
         self._start_sse()
@@ -987,10 +1617,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
         chunks: list[str] = []
 
         try:
-            self._send_sse_event("meta", {"term": title or "图片解析", "model": model, "imageId": image_id})
+            self._send_sse_event("meta", {"term": title or "图片解析", "model": model, "backend": backend, "imageId": image_id})
             with AGY_SEMAPHORE:
-                proc = spawn_agy_stream(prompt, model)
-                for ev_type, payload in iter_agy_stream(proc):
+                proc = spawn_model_stream(prompt, backend, actual_model, effort=effort, image_path=image_path if use_codex else None)
+                for ev_type, payload in iter_model_stream(backend, proc):
                     if ev_type == "ping":
                         self._send_sse_event("ping", {"elapsed": payload})
                         continue
@@ -1003,22 +1633,29 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 {
                     "fullText": "".join(chunks),
                     "model": model,
+                    "backend": backend,
                     "imageId": image_id,
                     "duration": duration,
                 },
             )
             self.log_message(
-                "explain-image done imageId=%s model=%s turns=%d chars=%d duration=%.2fs",
+                "explain-image done imageId=%s backend=%s model=%s turns=%d chars=%d duration=%.2fs",
                 image_id,
+                backend,
                 model,
                 len(history),
                 len("".join(chunks)),
                 duration,
             )
         except (BrokenPipeError, ConnectionResetError, OSError):
-            self.log_message("explain-image client disconnected imageId=%s elapsed=%.2fs", image_id, time.monotonic() - t0)
+            self.log_message(
+                "explain-image client disconnected imageId=%s backend=%s elapsed=%.2fs",
+                image_id,
+                backend,
+                time.monotonic() - t0,
+            )
         except Exception as e:
-            self.log_message("explain-image error imageId=%s err=%s", image_id, e)
+            self.log_message("explain-image error imageId=%s backend=%s err=%s", image_id, backend, e)
             try:
                 self._send_sse_event("error", {"error": str(e)})
             except Exception:
@@ -1034,14 +1671,20 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
 
 def main() -> None:
     os.makedirs(AGY_CWD, exist_ok=True)
+    os.makedirs(IMAGE_CACHE_DIR, exist_ok=True)
     agy_bin = find_agy_binary()
-    print(f"[Neon Reader Bridge] Listening on http://{HOST}:{PORT}", flush=True)
-    print(f"[Neon Reader Bridge] agy binary: {agy_bin or 'NOT FOUND'}", flush=True)
+    codex_bin = find_codex_binary()
+    gpt_model = detect_codex_default_model()
+    print(f"[AI Reader Bridge] Listening on http://{HOST}:{PORT}", flush=True)
+    print(f"[AI Reader Bridge] agy binary: {agy_bin or 'NOT FOUND'}", flush=True)
+    print(f"[AI Reader Bridge] codex binary: {codex_bin or 'NOT FOUND'} (default model: {gpt_model})", flush=True)
+    # Warm up agy model list in background so /health returns full model catalog immediately
+    _refresh_agy_models_async()
 
     server = ReusableThreadingHTTPServer((HOST, PORT), BridgeHandler)
 
     def _shutdown(signum: int, _frame: Any) -> None:
-        print(f"\n[Neon Reader Bridge] Received signal {signum}, shutting down...", flush=True)
+        print(f"\n[AI Reader Bridge] Received signal {signum}, shutting down...", flush=True)
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGINT, _shutdown)

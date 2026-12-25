@@ -1,14 +1,15 @@
 const DEFAULT_SETTINGS = {
   bridgeUrl: "http://127.0.0.1:18765",
-  translateModel: "gemini-4-neon-low",
-  explainModel: "gemini-4-neon-medium",
+  translateModel: "agy:gemini-4-neon-low",
+  explainModel: "agy:gemini-4-neon-medium",
   showFloatingBtn: true,
+  modelCatalog: null,
 };
 
-const MENU_EXPLAIN_ID = "neon-explain-term";
-const MENU_EXPLAIN_IMAGE_ID = "neon-explain-image";
-const MENU_CAPTURE_REGION_ID = "neon-capture-region";
-const MENU_TRANSLATE_ID = "neon-toggle-translate";
+const MENU_EXPLAIN_ID = "ai-reader-explain-term";
+const MENU_EXPLAIN_IMAGE_ID = "ai-reader-explain-image";
+const MENU_CAPTURE_REGION_ID = "ai-reader-capture-region";
+const MENU_TRANSLATE_ID = "ai-reader-toggle-translate";
 
 async function getSettings() {
   const stored = await chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS));
@@ -32,22 +33,22 @@ function setupContextMenus() {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
       id: MENU_EXPLAIN_ID,
-      title: '✨ 用 Gemini Neon 讲解「%s」技术要点',
+      title: '✨ 用 AI Reader 讲解「%s」技术要点',
       contexts: ["selection"],
     });
     chrome.contextMenus.create({
       id: MENU_EXPLAIN_IMAGE_ID,
-      title: "🖼️ 用 Gemini Neon 讲解这张图",
+      title: "🖼️ 用 AI Reader 讲解这张图",
       contexts: ["image"],
     });
     chrome.contextMenus.create({
       id: MENU_CAPTURE_REGION_ID,
-      title: "✂️ 框选图片 / 图表让 Neon 讲解",
+      title: "✂️ 框选图片 / 图表让 AI 讲解",
       contexts: ["page", "image"],
     });
     chrome.contextMenus.create({
       id: MENU_TRANSLATE_ID,
-      title: "🌐 Neon Reader：翻译 / 切换中英文",
+      title: "🌐 AI Reader：翻译 / 切换中英文",
       contexts: ["page"],
     });
   });
@@ -71,7 +72,7 @@ async function ensureContentScript(tabId) {
       await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
       return true;
     } catch (err) {
-      console.warn("[Neon Reader] Failed to inject content script:", err);
+      console.warn("[AI Reader] Failed to inject content script:", err);
       return false;
     }
   }
@@ -138,7 +139,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const url = (msg.bridgeUrl || settings.bridgeUrl).replace(/\/+$/, "");
       try {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 3500);
+        const timer = setTimeout(() => controller.abort(), 4000);
         const resp = await fetch(`${url}/health`, { signal: controller.signal });
         clearTimeout(timer);
         if (!resp.ok) {
@@ -146,12 +147,38 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return;
         }
         const data = await resp.json();
+        if (data?.model_catalog?.groups?.length) {
+          await saveSettings({ modelCatalog: data.model_catalog });
+        }
         sendResponse({ ok: Boolean(data.ok), data });
       } catch (err) {
         sendResponse({
           ok: false,
           error: err?.name === "AbortError" ? "连接超时" : (err?.message || "无法连接本地桥接服务"),
         });
+      }
+      return;
+    }
+    if (msg.type === "FETCH_MODELS") {
+      const settings = await getSettings();
+      const url = (msg.bridgeUrl || settings.bridgeUrl).replace(/\/+$/, "");
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 16000);
+        const suffix = msg.refresh ? "?refresh=1" : "";
+        const resp = await fetch(`${url}/api/models${suffix}`, { signal: controller.signal });
+        clearTimeout(timer);
+        if (!resp.ok) {
+          sendResponse({ ok: false, error: `HTTP ${resp.status}` });
+          return;
+        }
+        const data = await resp.json();
+        if (data?.model_catalog?.groups?.length) {
+          await saveSettings({ modelCatalog: data.model_catalog });
+        }
+        sendResponse({ ok: true, catalog: data.model_catalog });
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || "获取模型列表失败" });
       }
       return;
     }

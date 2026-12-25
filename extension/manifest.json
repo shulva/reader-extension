@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Neon Reader — Gemini Neon 翻译与技术要点讲解",
-  "version": "1.1.0",
-  "description": "使用本机 Gemini 4 Neon 进行英文文章主动双语翻译（一键切换原文/双语/译文）、划词右键技术要点深度讲解、以及网页图片与框选图表多模态讲解。",
+  "name": "AI Reader — 双语翻译与技术/图表深度讲解",
+  "version": "2.0.0",
+  "description": "使用本机 Antigravity (agy) 与 Codex (GPT) 多模型进行英文文章主动双语翻译（一键切换原文/双语/译文）、划词技术要点讲解及网页图片/框选图表多模态讲解。",
   "permissions": [
     "contextMenus",
     "activeTab",
@@ -19,7 +19,7 @@
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "Neon Reader (Gemini 4 Neon)",
+    "default_title": "AI Reader",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon16.png",

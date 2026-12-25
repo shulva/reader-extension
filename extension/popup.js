@@ -7,12 +7,39 @@ const els = {
   progressText: document.getElementById("progressText"),
   btnCancel: document.getElementById("btnCancel"),
   btnCaptureRegion: document.getElementById("btnCaptureRegion"),
+  btnRefreshModels: document.getElementById("btnRefreshModels"),
   modeButtons: Array.from(document.querySelectorAll(".mode-btn")),
   translateModel: document.getElementById("translateModel"),
   explainModel: document.getElementById("explainModel"),
   bridgeUrl: document.getElementById("bridgeUrl"),
   showFloatingBtn: document.getElementById("showFloatingBtn"),
   errorBanner: document.getElementById("errorBanner"),
+};
+
+const FALLBACK_CATALOG = {
+  groups: [
+    {
+      backend: "agy",
+      label: "Antigravity (agy)",
+      models: [
+        { id: "agy:gemini-4-neon-low", label: "Gemini Neon (Low)" },
+        { id: "agy:gemini-4-neon-medium", label: "Gemini Neon (Medium)" },
+        { id: "agy:gemini-4-neon-high", label: "Gemini Neon (High)" },
+        { id: "agy:gemini-4-carbon-medium", label: "Gemini Carbon (Medium)" },
+        { id: "agy:claude-sonnet-5-5-medium", label: "Claude Sonnet 5.5 (Medium)" },
+        { id: "agy:claude-opus-5-5-medium", label: "Claude Opus 5.5 (Medium)" },
+      ],
+    },
+    {
+      backend: "codex",
+      label: "Codex (GPT)",
+      models: [
+        { id: "codex:gpt-6.3-astra@low", label: "GPT-6.3-Astra (Low · 快速)" },
+        { id: "codex:gpt-6.3-astra@medium", label: "GPT-6.3-Astra (Medium · 均衡)" },
+        { id: "codex:gpt-6.3-astra@high", label: "GPT-6.3-Astra (High · 深度)" },
+      ],
+    },
+  ],
 };
 
 let currentPageState = {
@@ -41,12 +68,73 @@ function setBridgeStatus(state, text) {
   els.bridgeStatus.querySelector(".status-text").textContent = text;
 }
 
+function normalizeSelectedModel(val, catalog) {
+  const raw = String(val || "").trim();
+  const allIds = [];
+  for (const g of catalog?.groups || []) {
+    for (const m of g.models || []) allIds.push(m.id);
+  }
+  if (!raw) return allIds[0] || "agy:gemini-4-neon-low";
+  if (allIds.includes(raw)) return raw;
+  if (allIds.includes(`agy:${raw}`)) return `agy:${raw}`;
+  // Migrate legacy gpt-low / gpt-medium / gpt-high to first codex model with that effort
+  const legacyGpt = /^gpt-(low|medium|high|xhigh)$/.exec(raw);
+  if (legacyGpt) {
+    const match = allIds.find((id) => id.startsWith("codex:") && id.endsWith(`@${legacyGpt[1]}`));
+    if (match) return match;
+  }
+  return raw;
+}
+
+function populateModelSelect(selectEl, catalog, preferredValue) {
+  const effectiveCatalog = catalog?.groups?.length ? catalog : FALLBACK_CATALOG;
+  const targetVal = normalizeSelectedModel(preferredValue, effectiveCatalog);
+  selectEl.innerHTML = "";
+  let found = false;
+
+  for (const group of effectiveCatalog.groups) {
+    if (!group.models || group.models.length === 0) continue;
+    const og = document.createElement("optgroup");
+    og.label = group.label || group.backend;
+    for (const m of group.models) {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.label || m.id;
+      if (m.id === targetVal) found = true;
+      og.appendChild(opt);
+    }
+    selectEl.appendChild(og);
+  }
+
+  if (!found && targetVal) {
+    const customOpt = document.createElement("option");
+    customOpt.value = targetVal;
+    customOpt.textContent = targetVal;
+    selectEl.insertBefore(customOpt, selectEl.firstChild);
+  }
+  selectEl.value = targetVal;
+}
+
+function applyModelCatalog(catalog, translateModel, explainModel) {
+  populateModelSelect(els.translateModel, catalog, translateModel || els.translateModel.value);
+  populateModelSelect(els.explainModel, catalog, explainModel || els.explainModel.value);
+}
+
 async function checkBridgeHealth(bridgeUrl) {
   setBridgeStatus("checking", "检查中…");
   const res = await chrome.runtime.sendMessage({ type: "CHECK_HEALTH", bridgeUrl });
   if (res?.ok) {
-    setBridgeStatus("ok", "Neon 就绪");
+    const backends = res?.data?.backends || {};
+    const hasAgy = Boolean(backends.agy || res?.data?.agy_path);
+    const hasCodex = Boolean(backends.codex || res?.data?.codex_path);
+    const label = hasAgy && hasCodex ? "agy + codex 就绪" : hasCodex ? "codex 就绪" : "agy 就绪";
+    const gptModel = res?.data?.gpt_model ? ` (${res.data.gpt_model})` : "";
+    els.bridgeStatus.title = `Antigravity (agy): ${hasAgy ? "就绪" : "未找到"} | Codex (GPT): ${hasCodex ? "就绪" + gptModel : "未找到"}`;
+    setBridgeStatus("ok", label);
     showError("");
+    if (res?.data?.model_catalog?.groups?.length) {
+      applyModelCatalog(res.data.model_catalog);
+    }
   } else {
     setBridgeStatus("err", "桥接未启动");
     showError(
@@ -110,10 +198,13 @@ async function refreshPageState() {
 async function init() {
   const res = await chrome.runtime.sendMessage({ type: "GET_SETTINGS" });
   const settings = res?.settings || {};
-  els.translateModel.value = settings.translateModel || "gemini-4-neon-low";
-  els.explainModel.value = settings.explainModel || "gemini-4-neon-medium";
   els.bridgeUrl.value = settings.bridgeUrl || "http://127.0.0.1:18765";
   els.showFloatingBtn.checked = settings.showFloatingBtn !== false;
+  applyModelCatalog(
+    settings.modelCatalog || FALLBACK_CATALOG,
+    settings.translateModel || "agy:gemini-4-neon-low",
+    settings.explainModel || "agy:gemini-4-neon-medium"
+  );
 
   await Promise.all([checkBridgeHealth(els.bridgeUrl.value), refreshPageState()]);
 }
@@ -145,6 +236,27 @@ els.btnCaptureRegion.addEventListener("click", async () => {
     window.close();
   } else if (res?.error) {
     showError(res.error);
+  }
+});
+
+els.btnRefreshModels.addEventListener("click", async () => {
+  els.btnRefreshModels.textContent = "拉取中…";
+  els.btnRefreshModels.disabled = true;
+  try {
+    const res = await chrome.runtime.sendMessage({
+      type: "FETCH_MODELS",
+      bridgeUrl: els.bridgeUrl.value.trim(),
+      refresh: true,
+    });
+    if (res?.ok && res.catalog?.groups?.length) {
+      applyModelCatalog(res.catalog);
+      showError("");
+    } else if (res?.error) {
+      showError(`刷新模型列表失败：${res.error}`);
+    }
+  } finally {
+    els.btnRefreshModels.textContent = "↻ 刷新模型";
+    els.btnRefreshModels.disabled = false;
   }
 });
 

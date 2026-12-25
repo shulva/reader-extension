@@ -5,6 +5,32 @@
   // =========================================================================
   // 1. State & Settings
   // =========================================================================
+  const FALLBACK_MODEL_CATALOG = {
+    groups: [
+      {
+        backend: "agy",
+        label: "Antigravity (agy)",
+        models: [
+          { id: "agy:gemini-4-neon-low", label: "Gemini Neon (Low)" },
+          { id: "agy:gemini-4-neon-medium", label: "Gemini Neon (Medium)" },
+          { id: "agy:gemini-4-neon-high", label: "Gemini Neon (High)" },
+          { id: "agy:gemini-4-carbon-medium", label: "Gemini Carbon (Medium)" },
+          { id: "agy:claude-sonnet-5-5-medium", label: "Claude Sonnet 5.5 (Medium)" },
+          { id: "agy:claude-opus-5-5-medium", label: "Claude Opus 5.5 (Medium)" },
+        ],
+      },
+      {
+        backend: "codex",
+        label: "Codex (GPT)",
+        models: [
+          { id: "codex:gpt-6.3-astra@low", label: "GPT-6.3-Astra (Low · 快速)" },
+          { id: "codex:gpt-6.3-astra@medium", label: "GPT-6.3-Astra (Medium · 均衡)" },
+          { id: "codex:gpt-6.3-astra@high", label: "GPT-6.3-Astra (High · 深度)" },
+        ],
+      },
+    ],
+  };
+
   const state = {
     status: "idle", // idle | translating | done | error
     mode: "en", // en | bilingual | zh
@@ -14,9 +40,10 @@
     lastError: "",
     settings: {
       bridgeUrl: "http://127.0.0.1:18765",
-      translateModel: "gemini-4-neon-low",
-      explainModel: "gemini-4-neon-medium",
+      translateModel: "agy:gemini-4-neon-low",
+      explainModel: "agy:gemini-4-neon-medium",
       showFloatingBtn: true,
+      modelCatalog: null,
     },
   };
 
@@ -243,7 +270,7 @@
 
     transEl = document.createElement("span");
     transEl.className = "nr-trans-block nr-loading";
-    transEl.textContent = "Neon 翻译中…";
+    transEl.textContent = "AI 翻译中…";
 
     if (origWrap && origWrap.parentNode === el) {
       origWrap.insertAdjacentElement("afterend", transEl);
@@ -377,7 +404,7 @@
         payload: {
           items: payloadItems,
           pageTitle: document.title || "",
-          model: state.settings.translateModel || "gemini-4-neon-low",
+          model: state.settings.translateModel || "agy:gemini-4-neon-low",
         },
       });
     });
@@ -1085,6 +1112,12 @@
       border: 1px solid #bfdbfe;
     }
 
+    .nr-badge.codex {
+      background: #ecfdf5;
+      color: #047857;
+      border-color: #a7f3d0;
+    }
+
     .nr-term-title {
       font-size: 22px;
       font-weight: 700;
@@ -1611,20 +1644,20 @@
       <div id="nrPill" class="nr-pill hidden"></div>
       <div id="nrToast" class="nr-toast"></div>
       <div id="nrCaptureOverlay" class="nr-capture-overlay hidden">
-        <div class="nr-capture-hint">拖拽框选要让 Gemini Neon 讲解的图片 / 图表区域（按 Esc 或右键取消）</div>
+        <div class="nr-capture-hint">拖拽框选要让 AI Reader 讲解的图片 / 图表区域（按 Esc 或右键取消）</div>
         <div id="nrCaptureBox" class="nr-capture-box"><span id="nrCaptureSize" class="nr-capture-size"></span></div>
       </div>
       <div id="nrLightbox" class="nr-lightbox hidden" title="点击任意位置关闭放大预览">
         <img id="nrLightboxImg" alt="放大预览" />
       </div>
-      <aside id="nrDrawer" class="nr-drawer" aria-label="Gemini Neon 技术要点讲解">
+      <aside id="nrDrawer" class="nr-drawer" aria-label="AI Reader 技术要点讲解">
         <div id="nrResizeHandle" class="nr-resize-handle" title="拖拽调整大小"></div>
         <div id="nrDrawerHeader" class="nr-drawer-header" title="按住标题栏可拖动位置">
           <div class="nr-header-top">
             <div class="nr-title-wrap">
               <div class="nr-kicker">
                 <span id="nrKickerText">技术要点讲解</span>
-                <span class="nr-badge">Gemini 4 Neon</span>
+                <span id="nrBackendBadge" class="nr-badge">Antigravity</span>
               </div>
               <div id="nrTermTitle" class="nr-term-title"></div>
             </div>
@@ -1635,11 +1668,7 @@
             </div>
           </div>
           <div class="nr-controls-row">
-            <select id="nrModelSelect" class="nr-model-select" title="切换讲解深度">
-              <option value="gemini-4-neon-low">Neon Low · 快速</option>
-              <option value="gemini-4-neon-medium">Neon Medium · 均衡</option>
-              <option value="gemini-4-neon-high">Neon High · 深度</option>
-            </select>
+            <select id="nrModelSelect" class="nr-model-select" title="自由切换后端与模型"></select>
             <span id="nrMetaInfo" class="nr-meta-info"></span>
           </div>
           <div id="nrHistoryBar" class="nr-history-bar hidden"></div>
@@ -1671,6 +1700,7 @@
       drawerHeader: shadowRoot.getElementById("nrDrawerHeader"),
       resizeHandle: shadowRoot.getElementById("nrResizeHandle"),
       kickerText: shadowRoot.getElementById("nrKickerText"),
+      backendBadge: shadowRoot.getElementById("nrBackendBadge"),
       termTitle: shadowRoot.getElementById("nrTermTitle"),
       copyBtn: shadowRoot.getElementById("nrCopyBtn"),
       retryBtn: shadowRoot.getElementById("nrRetryBtn"),
@@ -1762,6 +1792,7 @@
       const session = explainState.sessions[explainState.activeIndex];
       if (!session) return;
       session.model = ui.modelSelect.value;
+      updateBackendBadge(session.model);
       if (session.messages.length <= 1) {
         session.messages = [];
         session.error = "";
@@ -1869,9 +1900,9 @@
       `;
     } else if (!state.hasTranslations) {
       ui.pill.innerHTML = `
-        <button class="nr-pill-btn primary" data-act="translate" type="button" title="点击使用 Gemini 4 Neon 翻译页面 (Alt+T)">译 翻译</button>
-        <button class="nr-pill-btn" data-act="capture" type="button" title="框选网页图片 / SVG / 图表让 Neon 讲解">框图</button>
-        ${explainState.sessions.length > 0 ? '<button class="nr-pill-btn" data-act="drawer" type="button" title="打开技术讲解抽屉">讲解</button>' : ""}
+        <button class="nr-pill-btn primary" data-act="translate" type="button" title="点击使用 AI Reader 翻译页面 (Alt+T)">译 翻译</button>
+        <button class="nr-pill-btn" data-act="capture" type="button" title="框选网页图片 / SVG / 图表让 AI 讲解">框图</button>
+        ${explainState.sessions.length > 0 ? '<button class="nr-pill-btn" data-act="drawer" type="button" title="打开 AI 讲解卡片">讲解</button>' : ""}
       `;
     } else {
       ui.pill.innerHTML = `
@@ -1880,8 +1911,8 @@
         <button class="nr-pill-btn ${state.mode === "zh" ? "active" : ""}" data-act="mode-zh" type="button">译文</button>
         <span class="nr-pill-divider"></span>
         <button class="nr-pill-btn" data-act="more" type="button" title="翻译新出现的段落">↻</button>
-        <button class="nr-pill-btn" data-act="capture" type="button" title="框选网页图片 / SVG / 图表让 Neon 讲解">框图</button>
-        ${explainState.sessions.length > 0 ? '<button class="nr-pill-btn" data-act="drawer" type="button" title="打开技术讲解抽屉">讲解</button>' : ""}
+        <button class="nr-pill-btn" data-act="capture" type="button" title="框选网页图片 / SVG / 图表让 AI 讲解">框图</button>
+        ${explainState.sessions.length > 0 ? '<button class="nr-pill-btn" data-act="drawer" type="button" title="打开 AI 讲解卡片">讲解</button>' : ""}
       `;
     }
 
@@ -1962,15 +1993,119 @@
     });
   }
 
+  function getActiveModelCatalog() {
+    if (state.settings.modelCatalog?.groups?.length) {
+      return state.settings.modelCatalog;
+    }
+    return FALLBACK_MODEL_CATALOG;
+  }
+
+  function normalizeModelId(val) {
+    const catalog = getActiveModelCatalog();
+    const raw = String(val || "").trim();
+    const allIds = [];
+    for (const g of catalog.groups || []) {
+      for (const m of g.models || []) allIds.push(m.id);
+    }
+    if (!raw) return allIds[0] || "agy:gemini-4-neon-medium";
+    if (allIds.includes(raw)) return raw;
+    if (allIds.includes(`agy:${raw}`)) return `agy:${raw}`;
+    const legacyGpt = /^gpt-(low|medium|high|xhigh)$/.exec(raw);
+    if (legacyGpt) {
+      const match = allIds.find((id) => id.startsWith("codex:") && id.endsWith(`@${legacyGpt[1]}`));
+      if (match) return match;
+    }
+    return raw;
+  }
+
+  function isCodexModelId(model) {
+    const s = String(model || "").trim();
+    return s.startsWith("codex:") || s.startsWith("gpt-");
+  }
+
+  function getModelDisplayLabel(model) {
+    const norm = normalizeModelId(model);
+    const catalog = getActiveModelCatalog();
+    for (const g of catalog.groups || []) {
+      for (const m of g.models || []) {
+        if (m.id === norm) return m.label || m.id;
+      }
+    }
+    return norm.replace(/^(agy|codex):/, "");
+  }
+
+  function getModelBrand(model) {
+    return isCodexModelId(model) ? "Codex · GPT" : "Antigravity · agy";
+  }
+
+  function updateBackendBadge(model) {
+    if (!ui.backendBadge) return;
+    const codex = isCodexModelId(model);
+    ui.backendBadge.textContent = getModelBrand(model);
+    ui.backendBadge.classList.toggle("codex", codex);
+  }
+
+  let renderedCatalogSig = "";
+  function syncCardModelSelect(selectedModel) {
+    if (!ui.modelSelect) return;
+    const catalog = getActiveModelCatalog();
+    const norm = normalizeModelId(selectedModel);
+    const sig = JSON.stringify(catalog);
+
+    if (sig !== renderedCatalogSig) {
+      ui.modelSelect.innerHTML = "";
+      for (const group of catalog.groups || []) {
+        if (!group.models || group.models.length === 0) continue;
+        const og = document.createElement("optgroup");
+        og.label = group.label || group.backend;
+        for (const m of group.models) {
+          const opt = document.createElement("option");
+          opt.value = m.id;
+          opt.textContent = m.label || m.id;
+          og.appendChild(opt);
+        }
+        ui.modelSelect.appendChild(og);
+      }
+      renderedCatalogSig = sig;
+    }
+
+    const exists = Array.from(ui.modelSelect.options).some((o) => o.value === norm);
+    if (!exists && norm) {
+      const opt = document.createElement("option");
+      opt.value = norm;
+      opt.textContent = norm.replace(/^(agy|codex):/, "");
+      ui.modelSelect.insertBefore(opt, ui.modelSelect.firstChild);
+    }
+    ui.modelSelect.value = norm;
+  }
+
+  async function ensureModelCatalogLoaded() {
+    if (state.settings.modelCatalog?.groups?.length) return;
+    try {
+      const res = await chrome.runtime.sendMessage({ type: "FETCH_MODELS", refresh: false });
+      if (res?.ok && res.catalog?.groups?.length) {
+        state.settings.modelCatalog = res.catalog;
+        const cur = explainState.sessions[explainState.activeIndex];
+        if (cur && ui.modelSelect) {
+          cur.model = normalizeModelId(cur.model);
+          syncCardModelSelect(cur.model);
+          updateBackendBadge(cur.model);
+        }
+      }
+    } catch {}
+  }
+
   function updateStreamingStatusText() {
     if (!ui.metaInfo) return;
+    const session = explainState.sessions[explainState.activeIndex];
+    const shortLabel = getModelDisplayLabel(session?.model).split(" (")[0];
     const elapsedSec = Math.round(explainState.waitingElapsed || 0);
     if (explainState.streaming) {
       ui.metaInfo.textContent = explainState.receivedFirstDelta
-        ? "Gemini 4 Neon 正在输出…"
+        ? `${shortLabel} 正在输出…`
         : elapsedSec >= 3
-        ? `Gemini 4 Neon 深度思考中… (${elapsedSec}s)`
-        : "Gemini 4 Neon 思考与生成中…";
+        ? `${shortLabel} 深度思考中… (${elapsedSec}s)`
+        : `${shortLabel} 思考与生成中…`;
       const indicatorSpan = ui.drawerBody?.querySelector(".nr-streaming-label");
       if (indicatorSpan) {
         indicatorSpan.textContent = explainState.receivedFirstDelta
@@ -1993,11 +2128,13 @@
 
     const isImage = session.kind === "image";
     ui.kickerText.textContent = isImage ? "图表 / 图片讲解" : "技术要点讲解";
+    session.model = normalizeModelId(session.model);
+    updateBackendBadge(session.model);
+    syncCardModelSelect(session.model);
     ui.followupInput.placeholder = isImage
       ? "继续追问这张图的细节（Enter 发送，Shift+Enter 换行）…"
       : "继续追问这个概念（Enter 发送，Shift+Enter 换行）…";
     ui.termTitle.textContent = session.term;
-    ui.modelSelect.value = session.model;
     if (explainState.streaming) {
       updateStreamingStatusText();
     } else {
@@ -2212,7 +2349,7 @@
       anchorRect: captured.anchorRect,
       pageTitle: captured.pageTitle,
       pageUrl: captured.pageUrl,
-      model: state.settings.explainModel || "gemini-4-neon-medium",
+      model: normalizeModelId(state.settings.explainModel || "agy:gemini-4-neon-medium"),
       messages: [],
       duration: "",
       error: "",
@@ -2223,6 +2360,7 @@
     explainState.activeIndex = 0;
 
     openDrawer(captured.anchorRect);
+    ensureModelCatalogLoaded();
     syncFloatingPill();
     streamExplainForSession(session, "");
   }
@@ -2277,7 +2415,7 @@
       imageUrl,
       fallbackImageDataUrl,
       previewUrl: previewUrl || imageDataUrl || fallbackImageDataUrl || imageUrl,
-      model: state.settings.explainModel || "gemini-4-neon-medium",
+      model: normalizeModelId(state.settings.explainModel || "agy:gemini-4-neon-medium"),
       messages: [],
       duration: "",
       error: "",
@@ -2288,6 +2426,7 @@
     explainState.activeIndex = 0;
 
     openDrawer(anchorRect);
+    ensureModelCatalogLoaded();
     syncFloatingPill();
     streamExplainForSession(session, "");
   }
@@ -2521,6 +2660,10 @@
       }
       if (msg.type === "SETTINGS_UPDATED" && msg.settings) {
         state.settings = { ...state.settings, ...msg.settings };
+        const cur = explainState.sessions[explainState.activeIndex];
+        if (cur && ui.modelSelect) {
+          syncCardModelSelect(cur.model);
+        }
         syncFloatingPill();
         sendResponse({ ok: true });
         return;
