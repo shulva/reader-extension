@@ -1634,6 +1634,8 @@
 
   function ensureShadowUI() {
     if (shadowRoot) return;
+    // Remove any stale shadow host left over from a previous extension reload
+    document.querySelectorAll("#neon-reader-shadow-host").forEach((el) => el.remove());
     const host = document.createElement("div");
     host.id = "neon-reader-shadow-host";
     document.documentElement.appendChild(host);
@@ -1901,7 +1903,6 @@
     } else if (!state.hasTranslations) {
       ui.pill.innerHTML = `
         <button class="nr-pill-btn primary" data-act="translate" type="button" title="点击使用 AI Reader 翻译页面 (Alt+T)">译 翻译</button>
-        <button class="nr-pill-btn" data-act="capture" type="button" title="框选网页图片 / SVG / 图表让 AI 讲解">框图</button>
         ${explainState.sessions.length > 0 ? '<button class="nr-pill-btn" data-act="drawer" type="button" title="打开 AI 讲解卡片">讲解</button>' : ""}
       `;
     } else {
@@ -1911,7 +1912,6 @@
         <button class="nr-pill-btn ${state.mode === "zh" ? "active" : ""}" data-act="mode-zh" type="button">译文</button>
         <span class="nr-pill-divider"></span>
         <button class="nr-pill-btn" data-act="more" type="button" title="翻译新出现的段落">↻</button>
-        <button class="nr-pill-btn" data-act="capture" type="button" title="框选网页图片 / SVG / 图表让 AI 讲解">框图</button>
         ${explainState.sessions.length > 0 ? '<button class="nr-pill-btn" data-act="drawer" type="button" title="打开 AI 讲解卡片">讲解</button>' : ""}
       `;
     }
@@ -1925,7 +1925,6 @@
         else if (act === "mode-bilingual") setDisplayMode("bilingual");
         else if (act === "mode-zh") setDisplayMode("zh");
         else if (act === "more") startPageTranslation(state.mode === "en" ? "bilingual" : state.mode);
-        else if (act === "capture") startRegionCapture();
         else if (act === "drawer") openDrawer();
       });
     });
@@ -2674,6 +2673,19 @@
   });
 
   // Initialize passive UI (NEVER auto-translates!)
-  applyModeClass("en");
+  // If re-injected after an extension reload on an already-translated page, preserve state cleanly
+  const existingTranslated = document.querySelector(".nr-trans-block:not(.nr-loading)");
+  if (existingTranslated) {
+    state.hasTranslations = true;
+    const root = document.documentElement;
+    const restoredMode = root.classList.contains("nr-mode-zh")
+      ? "zh"
+      : root.classList.contains("nr-mode-bilingual")
+      ? "bilingual"
+      : "en";
+    applyModeClass(restoredMode);
+  } else {
+    applyModeClass("en");
+  }
   loadSettings();
 })();
