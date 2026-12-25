@@ -41,12 +41,26 @@
         "https://*/*"
       ],
       "js": [
+        "vendor/katex/katex.min.js",
         "content.js"
       ],
       "css": [
         "content.css"
       ],
       "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "vendor/katex/katex.min.css",
+        "vendor/katex/katex-fonts.css",
+        "vendor/katex/fonts/*.woff2"
+      ],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ]
     }
   ],
   "commands": {

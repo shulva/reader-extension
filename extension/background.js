@@ -69,7 +69,7 @@ async function ensureContentScript(tabId) {
   } catch {
     try {
       await chrome.scripting.insertCSS({ target: { tabId }, files: ["content.css"] });
-      await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
+      await chrome.scripting.executeScript({ target: { tabId }, files: ["vendor/katex/katex.min.js", "content.js"] });
       return true;
     } catch (err) {
       console.warn("[AI Reader] Failed to inject content script:", err);

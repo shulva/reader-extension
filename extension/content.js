@@ -723,7 +723,7 @@
   }
 
   // =========================================================================
-  // 6. Safe Lightweight Markdown Renderer (for Explanation Drawer)
+  // 6. Safe Lightweight Markdown + LaTeX (KaTeX) Renderer
   // =========================================================================
   function escapeHtml(str) {
     return String(str)
@@ -733,23 +733,68 @@
       .replace(/"/g, "&quot;");
   }
 
+  function renderLatex(tex, displayMode = false) {
+    const cleanTex = String(tex || "").trim();
+    if (!cleanTex) return "";
+    if (typeof window.katex?.renderToString === "function") {
+      try {
+        const rendered = window.katex.renderToString(cleanTex, {
+          displayMode,
+          throwOnError: false,
+          strict: "ignore",
+          trust: false,
+          output: "htmlAndMathml",
+        });
+        return displayMode ? `<div class="nr-math-block">${rendered}</div>` : rendered;
+      } catch {}
+    }
+    return displayMode
+      ? `<div class="nr-math-block"><code class="nr-inline-code">${escapeHtml(cleanTex)}</code></div>`
+      : `<code class="nr-inline-code">${escapeHtml(cleanTex)}</code>`;
+  }
+
   function renderInlineMd(raw) {
-    let s = escapeHtml(raw);
-    // Inline code first (protect content)
-    const codeTokens = [];
-    s = s.replace(/`([^`\n]+)`/g, (_m, code) => {
-      const idx = codeTokens.length;
-      codeTokens.push(`<code class="nr-inline-code">${code}</code>`);
-      return `\u0000CODE${idx}\u0000`;
+    const tokens = [];
+    const stash = (html) => {
+      const idx = tokens.length;
+      tokens.push(html);
+      return `\u0000TOK${idx}\u0000`;
+    };
+
+    // 1. Protect inline code first so `$var` or `\(...\)` inside code is untouched
+    let s = String(raw).replace(/`([^`\n]+)`/g, (_m, code) =>
+      stash(`<code class="nr-inline-code">${escapeHtml(code)}</code>`)
+    );
+
+    // 2. Protect escaped dollar signs `\$`
+    s = s.replace(/\\\$/g, () => stash("$"));
+
+    // 3. Display math written inline: $$ ... $$ or \[ ... \]
+    s = s.replace(/\$\$([\s\S]+?)\$\$/g, (_m, tex) => stash(renderLatex(tex, true)));
+    s = s.replace(/\\\[([\s\S]+?)\\\]/g, (_m, tex) => stash(renderLatex(tex, true)));
+
+    // 4. Inline math: \( ... \)
+    s = s.replace(/\\\((.+?)\\\)/g, (_m, tex) => stash(renderLatex(tex, false)));
+
+    // 5. Inline math: $ ... $ (avoid matching currency like "$100 to $200")
+    s = s.replace(/(?<!\$)\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\$)/g, (full, tex) => {
+      const trimmed = tex.trim();
+      // Skip plain currency-like snippets without LaTeX commands/math operators
+      if (/^\d[\d,.\s]*(?:k|m|b|万|亿|美元|元)?$/i.test(trimmed)) {
+        return full;
+      }
+      return stash(renderLatex(trimmed, false));
     });
-    // Bold + italic
+
+    // 6. Escape remaining plain text and apply Markdown inline formatting
+    s = escapeHtml(s);
     s = s.replace(/\*\*\*([^*]+)\*\*\*/g, "<strong><em>$1</em></strong>");
     s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
     s = s.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
-    // Links [text](url)
     s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
-    // Restore inline code
-    s = s.replace(/\u0000CODE(\d+)\u0000/g, (_m, i) => codeTokens[Number(i)] || "");
+
+    // 7. Restore stashed code & math HTML
+    s = s.replace(/\u0000TOK(\d+)\u0000/g, (_m, i) => tokens[Number(i)] || "");
     return s;
   }
 
@@ -760,6 +805,9 @@
     let inCode = false;
     let codeLang = "";
     let codeLines = [];
+    let inMathBlock = false;
+    let mathDelim = ""; // "$$" | "\\]"
+    let mathLines = [];
     let listType = null; // 'ul' | 'ol'
     let inTable = false;
     let tableRows = [];
@@ -787,13 +835,14 @@
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
+      const trimmed = line.trim();
 
-      if (line.trim().startsWith("```")) {
+      if (trimmed.startsWith("```") && !inMathBlock) {
         closeList();
         flushTable();
         if (!inCode) {
           inCode = true;
-          codeLang = line.trim().slice(3).trim();
+          codeLang = trimmed.slice(3).trim();
           codeLines = [];
         } else {
           const langBadge = codeLang ? `<span class="nr-code-lang">${escapeHtml(codeLang)}</span>` : "";
@@ -814,6 +863,64 @@
         continue;
       }
 
+      // Multi-line display math blocks: $$ ... $$ or \[ ... \]
+      if (inMathBlock) {
+        if (mathDelim === "$$" && trimmed.endsWith("$$")) {
+          const beforeEnd = trimmed.slice(0, -2).trim();
+          if (beforeEnd) mathLines.push(beforeEnd);
+          html.push(renderLatex(mathLines.join("\n"), true));
+          inMathBlock = false;
+          mathDelim = "";
+          mathLines = [];
+        } else if (mathDelim === "\\]" && trimmed.endsWith("\\]")) {
+          const beforeEnd = trimmed.slice(0, -2).trim();
+          if (beforeEnd) mathLines.push(beforeEnd);
+          html.push(renderLatex(mathLines.join("\n"), true));
+          inMathBlock = false;
+          mathDelim = "";
+          mathLines = [];
+        } else {
+          mathLines.push(line);
+        }
+        continue;
+      }
+
+      // Single-line display math: $$ ... $$ or \[ ... \]
+      if (/^\$\$[\s\S]+\$\$$/.test(trimmed) && trimmed.length > 4) {
+        closeList();
+        flushTable();
+        html.push(renderLatex(trimmed.slice(2, -2), true));
+        continue;
+      }
+      if (/^\\\[[\s\S]+\\\]$/.test(trimmed) && trimmed.length > 4) {
+        closeList();
+        flushTable();
+        html.push(renderLatex(trimmed.slice(2, -2), true));
+        continue;
+      }
+
+      // Start of multi-line display math block
+      if (trimmed.startsWith("$$")) {
+        closeList();
+        flushTable();
+        inMathBlock = true;
+        mathDelim = "$$";
+        mathLines = [];
+        const rest = trimmed.slice(2).trim();
+        if (rest) mathLines.push(rest);
+        continue;
+      }
+      if (trimmed.startsWith("\\[")) {
+        closeList();
+        flushTable();
+        inMathBlock = true;
+        mathDelim = "\\]";
+        mathLines = [];
+        const rest = trimmed.slice(2).trim();
+        if (rest) mathLines.push(rest);
+        continue;
+      }
+
       // Table row detection
       if (/^\s*\|.+\|\s*$/.test(line)) {
         closeList();
@@ -825,7 +932,7 @@
         flushTable();
       }
 
-      if (!line.trim()) {
+      if (!trimmed) {
         closeList();
         continue;
       }
@@ -840,14 +947,14 @@
       }
 
       // Horizontal rule
-      if (/^([-*_]){3,}\s*$/.test(line.trim())) {
+      if (/^([-*_]){3,}\s*$/.test(trimmed)) {
         closeList();
         html.push("<hr />");
         continue;
       }
 
       // Blockquote
-      if (line.trim().startsWith(">")) {
+      if (trimmed.startsWith(">")) {
         closeList();
         html.push(`<blockquote>${renderInlineMd(line.replace(/^\s*>\s?/, ""))}</blockquote>`);
         continue;
@@ -885,6 +992,9 @@
     flushTable();
     if (inCode && codeLines.length > 0) {
       html.push(`<div class="nr-code-wrap"><pre><code>${escapeHtml(codeLines.join("\n"))}</code></pre></div>`);
+    }
+    if (inMathBlock && mathLines.length > 0) {
+      html.push(renderLatex(mathLines.join("\n"), true));
     }
 
     return html.join("\n");
@@ -1387,6 +1497,22 @@
       font-weight: 600;
     }
 
+    .nr-math-block {
+      margin: 12px 0;
+      padding: 6px 4px;
+      overflow-x: auto;
+      overflow-y: hidden;
+      text-align: center;
+    }
+
+    .nr-md .katex {
+      font-size: 1.06em;
+    }
+
+    .nr-md .katex-display {
+      margin: 0.25em 0;
+    }
+
     .nr-streaming-indicator {
       display: inline-flex;
       align-items: center;
@@ -1632,16 +1758,34 @@
     ui.drawer.style.maxHeight = `${Math.round(maxHeight)}px`;
   }
 
+  function ensureKatexFontsInDocument() {
+    if (document.getElementById("ai-reader-katex-fonts")) return;
+    try {
+      const link = document.createElement("link");
+      link.id = "ai-reader-katex-fonts";
+      link.rel = "stylesheet";
+      link.href = chrome.runtime.getURL("vendor/katex/katex-fonts.css");
+      (document.head || document.documentElement).appendChild(link);
+    } catch {}
+  }
+
   function ensureShadowUI() {
     if (shadowRoot) return;
     // Remove any stale shadow host left over from a previous extension reload
     document.querySelectorAll("#neon-reader-shadow-host").forEach((el) => el.remove());
+    ensureKatexFontsInDocument();
     const host = document.createElement("div");
     host.id = "neon-reader-shadow-host";
     document.documentElement.appendChild(host);
     shadowRoot = host.attachShadow({ mode: "open" });
 
+    let katexCssLink = "";
+    try {
+      katexCssLink = `<link rel="stylesheet" href="${chrome.runtime.getURL("vendor/katex/katex.min.css")}" />`;
+    } catch {}
+
     shadowRoot.innerHTML = `
+      ${katexCssLink}
       <style>${SHADOW_CSS}</style>
       <div id="nrPill" class="nr-pill hidden"></div>
       <div id="nrToast" class="nr-toast"></div>
