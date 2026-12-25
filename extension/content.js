@@ -27,7 +27,10 @@
   const explainState = {
     open: false,
     streaming: false,
+    waitingElapsed: 0,
+    receivedFirstDelta: false,
     port: null,
+    pingTimer: null,
     activeIndex: -1,
     sessions: [], // [{ term, context, model, messages: [{role, content}], duration, error }]
   };
@@ -309,10 +312,18 @@
       const port = chrome.runtime.connect({ name: "neon-translate-stream" });
       activeTranslatePorts.add(port);
 
+      // Keep MV3 Service Worker alive during long translation batches
+      const pingTimer = setInterval(() => {
+        try {
+          port.postMessage({ type: "PING" });
+        } catch {}
+      }, 15000);
+
       let finished = false;
       const done = () => {
         if (finished) return;
         finished = true;
+        clearInterval(pingTimer);
         activeTranslatePorts.delete(port);
         // Clean up any items in this batch that didn't receive output
         for (const entry of batch) {
@@ -455,10 +466,11 @@
   }
 
   // =========================================================================
-  // 5. Context & Anchor Extraction for Tech Explanation
+  // 5. Context & Anchor Extraction for Tech & Image Explanation
   // =========================================================================
   let lastSelectionRect = null;
   let lastContextPoint = null;
+  let lastContextImageEl = null;
 
   function cloneRect(r) {
     if (!r || (r.width === 0 && r.height === 0)) return null;
@@ -496,11 +508,143 @@
     "contextmenu",
     (e) => {
       lastContextPoint = { x: e.clientX, y: e.clientY };
+      lastContextImageEl = e.target?.closest?.("img") || null;
       const r = readCurrentSelectionRect();
       if (r) lastSelectionRect = r;
     },
     true
   );
+
+  function cleanBlockText(el) {
+    if (!el || !(el instanceof Element)) return "";
+    const clone = el.cloneNode(true);
+    clone.querySelectorAll?.(".nr-trans-block").forEach((n) => n.remove());
+    return (clone.textContent || "").replace(/\s+/g, " ").trim();
+  }
+
+  function extractContextAroundElement(el) {
+    if (!el || !(el instanceof Element)) return "";
+    const container =
+      el.closest("figure, p, li, blockquote, td, th, section, article, div") || el.parentElement;
+    if (!container) return "";
+
+    const parts = [];
+    const seen = new Set();
+    const pushUnique = (txt, maxLen) => {
+      const t = (txt || "").trim();
+      if (!t || seen.has(t)) return;
+      seen.add(t);
+      parts.push(t.slice(0, maxLen));
+    };
+
+    const prevText = cleanBlockText(container.previousElementSibling);
+    if (prevText && prevText.length < 450) pushUnique(prevText, 450);
+
+    const selfText = cleanBlockText(container);
+    if (selfText) pushUnique(selfText, 700);
+
+    const nextText = cleanBlockText(container.nextElementSibling);
+    if (nextText && nextText.length < 450) pushUnique(nextText, 450);
+
+    return parts.join("\n\n").slice(0, 1200);
+  }
+
+  function extractCaptionForImage(imgEl) {
+    if (!imgEl || !(imgEl instanceof Element)) return "";
+    const figure = imgEl.closest("figure");
+    if (figure) {
+      const cap = figure.querySelector("figcaption");
+      const capText = cleanBlockText(cap);
+      if (capText) return capText.slice(0, 500);
+    }
+    const alt = (imgEl.getAttribute("alt") || "").trim();
+    const title = (imgEl.getAttribute("title") || "").trim();
+    const aria = (imgEl.getAttribute("aria-label") || "").trim();
+    return (alt || title || aria).slice(0, 500);
+  }
+
+  function waitNextPaint() {
+    return new Promise((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(resolve));
+    });
+  }
+
+  function exportImageElToDataUrl(imgEl, maxDim = 1600) {
+    try {
+      const nw = imgEl.naturalWidth || imgEl.width || 0;
+      const nh = imgEl.naturalHeight || imgEl.height || 0;
+      if (nw < 8 || nh < 8) return "";
+      const scale = Math.min(1, maxDim / Math.max(nw, nh));
+      const w = Math.max(1, Math.round(nw * scale));
+      const h = Math.max(1, Math.round(nh * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return "";
+      // White background helps transparent diagrams/formulas stay legible
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(imgEl, 0, 0, w, h);
+      return canvas.toDataURL("image/png");
+    } catch {
+      return "";
+    }
+  }
+
+  function cropDataUrlByViewportRect(fullDataUrl, rect, maxDim = 1600) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const vw = window.innerWidth || document.documentElement.clientWidth || 1;
+          const vh = window.innerHeight || document.documentElement.clientHeight || 1;
+          const scaleX = img.naturalWidth / vw;
+          const scaleY = img.naturalHeight / vh;
+
+          const sx = Math.max(0, Math.round(rect.left * scaleX));
+          const sy = Math.max(0, Math.round(rect.top * scaleY));
+          const sw = Math.max(1, Math.min(img.naturalWidth - sx, Math.round(rect.width * scaleX)));
+          const sh = Math.max(1, Math.min(img.naturalHeight - sy, Math.round(rect.height * scaleY)));
+
+          const outScale = Math.min(1, maxDim / Math.max(sw, sh));
+          const dw = Math.max(1, Math.round(sw * outScale));
+          const dh = Math.max(1, Math.round(sh * outScale));
+
+          const canvas = document.createElement("canvas");
+          canvas.width = dw;
+          canvas.height = dh;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) {
+            reject(new Error("Canvas 初始化失败"));
+            return;
+          }
+          ctx.drawImage(img, sx, sy, sw, sh, 0, 0, dw, dh);
+          resolve(canvas.toDataURL("image/png"));
+        } catch (err) {
+          reject(err);
+        }
+      };
+      img.onerror = () => reject(new Error("截图解码失败"));
+      img.src = fullDataUrl;
+    });
+  }
+
+  async function captureViewportCrop(rect) {
+    const host = document.getElementById("neon-reader-shadow-host");
+    const prevDisplay = host ? host.style.display : "";
+    if (host) host.style.display = "none";
+    try {
+      await waitNextPaint();
+      const res = await chrome.runtime.sendMessage({ type: "CAPTURE_VISIBLE_TAB" });
+      if (!res?.ok || !res.dataUrl) {
+        throw new Error(res?.error || "截取网页画面失败");
+      }
+      return await cropDataUrlByViewportRect(res.dataUrl, rect);
+    } finally {
+      if (host) host.style.display = prevDisplay;
+    }
+  }
 
   function captureSelectionContext(fallbackTerm = "") {
     const sel = window.getSelection();
@@ -841,9 +985,9 @@
       position: fixed;
       top: 48px;
       left: 48px;
-      width: 500px;
+      width: 560px;
       max-width: calc(100vw - 24px);
-      max-height: min(680px, calc(100vh - 24px));
+      max-height: min(740px, calc(100vh - 24px));
       z-index: 2147483644;
       display: flex;
       flex-direction: column;
@@ -921,7 +1065,7 @@
     }
 
     .nr-kicker {
-      font-size: 12.5px;
+      font-size: 14px;
       color: #475569;
       font-weight: 600;
       display: flex;
@@ -932,9 +1076,9 @@
 
     .nr-badge {
       display: inline-block;
-      padding: 1px 8px;
+      padding: 2px 9px;
       border-radius: 999px;
-      font-size: 11.5px;
+      font-size: 13px;
       font-weight: 600;
       background: #eff6ff;
       color: #1d4ed8;
@@ -942,7 +1086,7 @@
     }
 
     .nr-term-title {
-      font-size: 19px;
+      font-size: 22px;
       font-weight: 700;
       color: #0f172a;
       word-break: break-word;
@@ -954,7 +1098,7 @@
     .nr-header-actions {
       display: flex;
       align-items: center;
-      gap: 5px;
+      gap: 6px;
       flex-shrink: 0;
     }
 
@@ -963,8 +1107,8 @@
       background: #ffffff;
       color: #334155;
       border-radius: 7px;
-      padding: 5px 10px;
-      font-size: 13px;
+      padding: 6px 11px;
+      font-size: 14px;
       font-weight: 500;
       cursor: pointer;
       transition: all 0.14s ease;
@@ -988,8 +1132,8 @@
       color: #1e293b;
       border: 1px solid #cbd5e1;
       border-radius: 7px;
-      padding: 5px 9px;
-      font-size: 13px;
+      padding: 6px 10px;
+      font-size: 14px;
       outline: none;
       cursor: pointer;
     }
@@ -999,7 +1143,7 @@
     }
 
     .nr-meta-info {
-      font-size: 12.5px;
+      font-size: 13.5px;
       color: #64748b;
     }
 
@@ -1017,7 +1161,7 @@
 
     .nr-history-chip {
       flex-shrink: 0;
-      max-width: 160px;
+      max-width: 170px;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -1025,8 +1169,8 @@
       background: #ffffff;
       color: #475569;
       border-radius: 999px;
-      padding: 4px 11px;
-      font-size: 12.5px;
+      padding: 5px 12px;
+      font-size: 13.5px;
       cursor: pointer;
     }
 
@@ -1038,10 +1182,10 @@
     }
 
     .nr-context-box {
-      padding: 9px 16px;
+      padding: 10px 18px;
       background: #f8fafc;
       border-bottom: 1px solid #e6ecf5;
-      font-size: 13.5px;
+      font-size: 15px;
       color: #475569;
       flex-shrink: 0;
     }
@@ -1058,33 +1202,33 @@
     }
 
     .nr-context-text {
-      margin-top: 7px;
-      max-height: 110px;
+      margin-top: 8px;
+      max-height: 120px;
       overflow-y: auto;
-      line-height: 1.55;
+      line-height: 1.6;
       color: #334155;
       border-left: 3px solid #93c5fd;
-      padding-left: 10px;
+      padding-left: 11px;
     }
 
     .nr-drawer-body {
       flex: 1;
       overflow-y: auto;
-      padding: 16px 18px 20px;
-      font-size: 16px;
-      line-height: 1.8;
+      padding: 18px 20px 22px;
+      font-size: 18px;
+      line-height: 1.85;
       color: #1e293b;
       background: #ffffff;
       display: flex;
       flex-direction: column;
-      gap: 15px;
+      gap: 16px;
       user-select: text;
     }
 
     .nr-msg {
       display: flex;
       flex-direction: column;
-      gap: 7px;
+      gap: 8px;
     }
 
     .nr-msg-user {
@@ -1093,45 +1237,45 @@
       background: #eff6ff;
       border: 1px solid #bfdbfe;
       color: #1e3a8a;
-      padding: 9px 14px;
+      padding: 10px 15px;
       border-radius: 12px 12px 3px 12px;
-      font-size: 15px;
-      line-height: 1.55;
+      font-size: 17px;
+      line-height: 1.6;
     }
 
     .nr-md h1, .nr-md h2, .nr-md h3, .nr-md h4 {
       color: #0f172a;
-      margin: 14px 0 7px;
+      margin: 16px 0 8px;
       line-height: 1.4;
       font-weight: 700;
     }
     .nr-md h1:first-child, .nr-md h2:first-child, .nr-md h3:first-child {
       margin-top: 0;
     }
-    .nr-md h1 { font-size: 19px; }
-    .nr-md h2 { font-size: 18px; }
+    .nr-md h1 { font-size: 22px; }
+    .nr-md h2 { font-size: 20.5px; }
     .nr-md h3 {
-      font-size: 17px;
+      font-size: 19.5px;
       color: #1d4ed8;
     }
-    .nr-md h4 { font-size: 16px; }
+    .nr-md h4 { font-size: 18.5px; }
     .nr-md p {
-      margin: 8px 0;
+      margin: 9px 0;
     }
     .nr-md ul, .nr-md ol {
-      margin: 8px 0 10px 22px;
+      margin: 9px 0 11px 24px;
       padding: 0;
     }
     .nr-md li {
-      margin: 5px 0;
+      margin: 6px 0;
     }
     .nr-md strong {
       color: #0f172a;
       font-weight: 700;
     }
     .nr-md blockquote {
-      margin: 10px 0;
-      padding: 8px 12px;
+      margin: 12px 0;
+      padding: 10px 14px;
       border-left: 3.5px solid #3b82f6;
       background: #f0f6ff;
       border-radius: 0 8px 8px 0;
@@ -1140,7 +1284,7 @@
     .nr-md hr {
       border: none;
       border-top: 1px solid #e2e8f0;
-      margin: 12px 0;
+      margin: 14px 0;
     }
     .nr-md a {
       color: #2563eb;
@@ -1148,7 +1292,7 @@
     }
     .nr-inline-code {
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 14px;
+      font-size: 16px;
       background: #f1f5f9;
       color: #0f4c81;
       padding: 2px 6px;
@@ -1156,7 +1300,7 @@
       border: 1px solid #dce4f0;
     }
     .nr-code-wrap {
-      margin: 10px 0;
+      margin: 12px 0;
       border-radius: 9px;
       overflow: hidden;
       border: 1px solid #dce4f0;
@@ -1166,10 +1310,10 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 5px 11px;
+      padding: 6px 12px;
       background: #eef2f7;
       border-bottom: 1px solid #dce4f0;
-      font-size: 12.5px;
+      font-size: 13.5px;
       color: #475569;
     }
     .nr-code-copy {
@@ -1177,31 +1321,31 @@
       border: none;
       color: #2563eb;
       cursor: pointer;
-      font-size: 12.5px;
+      font-size: 13.5px;
       font-weight: 500;
-      padding: 1px 5px;
+      padding: 1px 6px;
     }
     .nr-code-wrap pre {
       margin: 0;
-      padding: 11px 14px;
+      padding: 12px 15px;
       overflow-x: auto;
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 14px;
-      line-height: 1.6;
+      font-size: 15.5px;
+      line-height: 1.65;
       color: #1e293b;
     }
     .nr-table-wrap {
       overflow-x: auto;
-      margin: 10px 0;
+      margin: 12px 0;
     }
     .nr-md table {
       width: 100%;
       border-collapse: collapse;
-      font-size: 14.5px;
+      font-size: 16.5px;
     }
     .nr-md th, .nr-md td {
       border: 1px solid #d5dfee;
-      padding: 7px 10px;
+      padding: 8px 11px;
       text-align: left;
     }
     .nr-md th {
@@ -1213,15 +1357,15 @@
     .nr-streaming-indicator {
       display: inline-flex;
       align-items: center;
-      gap: 8px;
-      font-size: 14px;
+      gap: 9px;
+      font-size: 15.5px;
       color: #2563eb;
       padding: 6px 0;
     }
 
     .nr-dot-pulse {
-      width: 9px;
-      height: 9px;
+      width: 10px;
+      height: 10px;
       border-radius: 50%;
       background: #2563eb;
       animation: nr-blink 1s ease-in-out infinite;
@@ -1237,18 +1381,18 @@
       border: 1px solid #fecaca;
       color: #b91c1c;
       border-radius: 9px;
-      padding: 11px 14px;
-      font-size: 14px;
-      line-height: 1.55;
+      padding: 12px 15px;
+      font-size: 15.5px;
+      line-height: 1.6;
       white-space: pre-wrap;
     }
 
     .nr-drawer-footer {
-      padding: 11px 14px;
+      padding: 12px 16px;
       border-top: 1px solid #e6ecf5;
       background: #f8fafc;
       display: flex;
-      gap: 9px;
+      gap: 10px;
       align-items: flex-end;
       flex-shrink: 0;
     }
@@ -1259,11 +1403,11 @@
       color: #1e293b;
       border: 1px solid #cbd5e1;
       border-radius: 9px;
-      padding: 9px 12px;
-      font-size: 14.5px;
+      padding: 10px 13px;
+      font-size: 16px;
       font-family: inherit;
       resize: none;
-      max-height: 96px;
+      max-height: 104px;
       outline: none;
       line-height: 1.5;
     }
@@ -1278,8 +1422,8 @@
       background: linear-gradient(135deg, #2563eb, #4f46e5);
       color: #ffffff;
       border-radius: 9px;
-      padding: 9px 15px;
-      font-size: 14.5px;
+      padding: 10px 17px;
+      font-size: 16px;
       font-weight: 600;
       cursor: pointer;
       white-space: nowrap;
@@ -1289,6 +1433,111 @@
       opacity: 0.5;
       cursor: not-allowed;
     }
+
+    /* Image Preview inside Explanation Card */
+    .nr-image-preview-wrap {
+      padding: 10px 18px;
+      background: #f8fafc;
+      border-bottom: 1px solid #e6ecf5;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+
+    .nr-image-preview-wrap.hidden {
+      display: none;
+    }
+
+    .nr-image-thumb {
+      max-width: 100%;
+      max-height: 170px;
+      border-radius: 8px;
+      border: 1px solid #d5dfee;
+      background: #ffffff;
+      object-fit: contain;
+      cursor: zoom-in;
+      display: block;
+      margin: 0 auto;
+      box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+    }
+
+    /* Lightbox for full-size image viewing */
+    .nr-lightbox {
+      position: fixed;
+      inset: 0;
+      z-index: 2147483647;
+      background: rgba(15, 23, 42, 0.82);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 28px;
+      cursor: zoom-out;
+    }
+
+    .nr-lightbox.hidden {
+      display: none;
+    }
+
+    .nr-lightbox img {
+      max-width: 92vw;
+      max-height: 90vh;
+      border-radius: 10px;
+      background: #ffffff;
+      box-shadow: 0 18px 60px rgba(0, 0, 0, 0.45);
+    }
+
+    /* Region Capture Overlay */
+    .nr-capture-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 2147483646;
+      background: rgba(15, 23, 42, 0.32);
+      cursor: crosshair;
+      user-select: none;
+    }
+
+    .nr-capture-overlay.hidden {
+      display: none;
+    }
+
+    .nr-capture-hint {
+      position: fixed;
+      top: 18px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(15, 23, 42, 0.9);
+      color: #f8fafc;
+      padding: 9px 18px;
+      border-radius: 999px;
+      font-size: 14.5px;
+      font-weight: 500;
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.28);
+      pointer-events: none;
+      white-space: nowrap;
+    }
+
+    .nr-capture-box {
+      position: fixed;
+      border: 2px solid #3b82f6;
+      background: rgba(59, 130, 246, 0.14);
+      box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.75) inset;
+      pointer-events: none;
+      display: none;
+    }
+
+    .nr-capture-size {
+      position: absolute;
+      right: 0;
+      bottom: -26px;
+      background: #1d4ed8;
+      color: #ffffff;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 5px;
+      white-space: nowrap;
+    }
   `;
 
   function positionCardNearAnchor(anchorRect) {
@@ -1297,8 +1546,8 @@
     const gap = 14;
     const vw = window.innerWidth || 1280;
     const vh = window.innerHeight || 800;
-    const defaultW = Math.min(500, vw - margin * 2);
-    const preferredH = Math.min(640, vh - margin * 2);
+    const defaultW = Math.min(560, vw - margin * 2);
+    const preferredH = Math.min(720, vh - margin * 2);
 
     ui.drawer.style.height = "";
     ui.drawer.style.width = `${defaultW}px`;
@@ -1361,13 +1610,20 @@
       <style>${SHADOW_CSS}</style>
       <div id="nrPill" class="nr-pill hidden"></div>
       <div id="nrToast" class="nr-toast"></div>
+      <div id="nrCaptureOverlay" class="nr-capture-overlay hidden">
+        <div class="nr-capture-hint">拖拽框选要让 Gemini Neon 讲解的图片 / 图表区域（按 Esc 或右键取消）</div>
+        <div id="nrCaptureBox" class="nr-capture-box"><span id="nrCaptureSize" class="nr-capture-size"></span></div>
+      </div>
+      <div id="nrLightbox" class="nr-lightbox hidden" title="点击任意位置关闭放大预览">
+        <img id="nrLightboxImg" alt="放大预览" />
+      </div>
       <aside id="nrDrawer" class="nr-drawer" aria-label="Gemini Neon 技术要点讲解">
         <div id="nrResizeHandle" class="nr-resize-handle" title="拖拽调整大小"></div>
         <div id="nrDrawerHeader" class="nr-drawer-header" title="按住标题栏可拖动位置">
           <div class="nr-header-top">
             <div class="nr-title-wrap">
               <div class="nr-kicker">
-                <span>技术要点讲解</span>
+                <span id="nrKickerText">技术要点讲解</span>
                 <span class="nr-badge">Gemini 4 Neon</span>
               </div>
               <div id="nrTermTitle" class="nr-term-title"></div>
@@ -1388,6 +1644,9 @@
           </div>
           <div id="nrHistoryBar" class="nr-history-bar hidden"></div>
         </div>
+        <div id="nrImagePreviewWrap" class="nr-image-preview-wrap hidden">
+          <img id="nrImageThumb" class="nr-image-thumb" alt="待讲解图片预览" title="点击放大查看原图" />
+        </div>
         <details id="nrContextBox" class="nr-context-box hidden">
           <summary>查看已捕获的上下文片段</summary>
           <div id="nrContextText" class="nr-context-text"></div>
@@ -1403,9 +1662,15 @@
     ui = {
       pill: shadowRoot.getElementById("nrPill"),
       toast: shadowRoot.getElementById("nrToast"),
+      captureOverlay: shadowRoot.getElementById("nrCaptureOverlay"),
+      captureBox: shadowRoot.getElementById("nrCaptureBox"),
+      captureSize: shadowRoot.getElementById("nrCaptureSize"),
+      lightbox: shadowRoot.getElementById("nrLightbox"),
+      lightboxImg: shadowRoot.getElementById("nrLightboxImg"),
       drawer: shadowRoot.getElementById("nrDrawer"),
       drawerHeader: shadowRoot.getElementById("nrDrawerHeader"),
       resizeHandle: shadowRoot.getElementById("nrResizeHandle"),
+      kickerText: shadowRoot.getElementById("nrKickerText"),
       termTitle: shadowRoot.getElementById("nrTermTitle"),
       copyBtn: shadowRoot.getElementById("nrCopyBtn"),
       retryBtn: shadowRoot.getElementById("nrRetryBtn"),
@@ -1413,6 +1678,8 @@
       modelSelect: shadowRoot.getElementById("nrModelSelect"),
       metaInfo: shadowRoot.getElementById("nrMetaInfo"),
       historyBar: shadowRoot.getElementById("nrHistoryBar"),
+      imagePreviewWrap: shadowRoot.getElementById("nrImagePreviewWrap"),
+      imageThumb: shadowRoot.getElementById("nrImageThumb"),
       contextBox: shadowRoot.getElementById("nrContextBox"),
       contextText: shadowRoot.getElementById("nrContextText"),
       drawerBody: shadowRoot.getElementById("nrDrawerBody"),
@@ -1420,11 +1687,34 @@
       sendBtn: shadowRoot.getElementById("nrSendBtn"),
     };
 
+    // Image lightbox zoom
+    ui.imageThumb.addEventListener("click", () => {
+      const src = ui.imageThumb.src;
+      if (!src) return;
+      ui.lightboxImg.src = src;
+      ui.lightbox.classList.remove("hidden");
+    });
+    ui.lightbox.addEventListener("click", () => {
+      ui.lightbox.classList.add("hidden");
+      ui.lightboxImg.src = "";
+    });
+
     // Close button & Escape key
     ui.closeBtn.addEventListener("click", closeDrawer);
     window.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && explainState.open) {
-        closeDrawer();
+      if (e.key === "Escape") {
+        if (ui.lightbox && !ui.lightbox.classList.contains("hidden")) {
+          ui.lightbox.classList.add("hidden");
+          ui.lightboxImg.src = "";
+          return;
+        }
+        if (captureState.active) {
+          cancelRegionCapture();
+          return;
+        }
+        if (explainState.open) {
+          closeDrawer();
+        }
       }
     });
 
@@ -1580,6 +1870,7 @@
     } else if (!state.hasTranslations) {
       ui.pill.innerHTML = `
         <button class="nr-pill-btn primary" data-act="translate" type="button" title="点击使用 Gemini 4 Neon 翻译页面 (Alt+T)">译 翻译</button>
+        <button class="nr-pill-btn" data-act="capture" type="button" title="框选网页图片 / SVG / 图表让 Neon 讲解">框图</button>
         ${explainState.sessions.length > 0 ? '<button class="nr-pill-btn" data-act="drawer" type="button" title="打开技术讲解抽屉">讲解</button>' : ""}
       `;
     } else {
@@ -1589,6 +1880,7 @@
         <button class="nr-pill-btn ${state.mode === "zh" ? "active" : ""}" data-act="mode-zh" type="button">译文</button>
         <span class="nr-pill-divider"></span>
         <button class="nr-pill-btn" data-act="more" type="button" title="翻译新出现的段落">↻</button>
+        <button class="nr-pill-btn" data-act="capture" type="button" title="框选网页图片 / SVG / 图表让 Neon 讲解">框图</button>
         ${explainState.sessions.length > 0 ? '<button class="nr-pill-btn" data-act="drawer" type="button" title="打开技术讲解抽屉">讲解</button>' : ""}
       `;
     }
@@ -1602,6 +1894,7 @@
         else if (act === "mode-bilingual") setDisplayMode("bilingual");
         else if (act === "mode-zh") setDisplayMode("zh");
         else if (act === "more") startPageTranslation(state.mode === "en" ? "bilingual" : state.mode);
+        else if (act === "capture") startRegionCapture();
         else if (act === "drawer") openDrawer();
       });
     });
@@ -1631,6 +1924,10 @@
   }
 
   function stopExplainStream() {
+    if (explainState.pingTimer) {
+      clearInterval(explainState.pingTimer);
+      explainState.pingTimer = null;
+    }
     if (explainState.port) {
       try {
         explainState.port.postMessage({ type: "CANCEL" });
@@ -1639,6 +1936,8 @@
       explainState.port = null;
     }
     explainState.streaming = false;
+    explainState.waitingElapsed = 0;
+    explainState.receivedFirstDelta = false;
   }
 
   function renderHistoryBar() {
@@ -1652,7 +1951,7 @@
       const chip = document.createElement("button");
       chip.type = "button";
       chip.className = `nr-history-chip ${idx === explainState.activeIndex ? "active" : ""}`;
-      chip.textContent = sess.term;
+      chip.textContent = sess.kind === "image" ? `🖼️ ${sess.term}` : sess.term;
       chip.title = sess.term;
       chip.addEventListener("click", () => {
         stopExplainStream();
@@ -1663,18 +1962,57 @@
     });
   }
 
-  function renderActiveExplainSession() {
+  function updateStreamingStatusText() {
+    if (!ui.metaInfo) return;
+    const elapsedSec = Math.round(explainState.waitingElapsed || 0);
+    if (explainState.streaming) {
+      ui.metaInfo.textContent = explainState.receivedFirstDelta
+        ? "Gemini 4 Neon 正在输出…"
+        : elapsedSec >= 3
+        ? `Gemini 4 Neon 深度思考中… (${elapsedSec}s)`
+        : "Gemini 4 Neon 思考与生成中…";
+      const indicatorSpan = ui.drawerBody?.querySelector(".nr-streaming-label");
+      if (indicatorSpan) {
+        indicatorSpan.textContent = explainState.receivedFirstDelta
+          ? "正在流式输出…"
+          : elapsedSec >= 3
+          ? `深度思考中，请稍候… (${elapsedSec}s)`
+          : "正在连接与思考…";
+      }
+    }
+  }
+
+  function renderActiveExplainSession(forceScroll = false) {
     ensureShadowUI();
     const session = explainState.sessions[explainState.activeIndex];
     if (!session) return;
 
+    const prevScrollHeight = ui.drawerBody.scrollHeight;
+    const prevScrollTop = ui.drawerBody.scrollTop;
+    const wasNearBottom = prevScrollHeight - prevScrollTop - ui.drawerBody.clientHeight < 90;
+
+    const isImage = session.kind === "image";
+    ui.kickerText.textContent = isImage ? "图表 / 图片讲解" : "技术要点讲解";
+    ui.followupInput.placeholder = isImage
+      ? "继续追问这张图的细节（Enter 发送，Shift+Enter 换行）…"
+      : "继续追问这个概念（Enter 发送，Shift+Enter 换行）…";
     ui.termTitle.textContent = session.term;
     ui.modelSelect.value = session.model;
-    ui.metaInfo.textContent = explainState.streaming
-      ? "Gemini 4 Neon 思考与生成中…"
-      : session.duration
-      ? `耗时 ${session.duration}s`
-      : "";
+    if (explainState.streaming) {
+      updateStreamingStatusText();
+    } else {
+      ui.metaInfo.textContent = session.duration ? `耗时 ${session.duration}s` : "";
+    }
+
+    const previewSrc = session.previewUrl || session.imageDataUrl || session.fallbackImageDataUrl || session.imageUrl || "";
+    if (isImage && previewSrc) {
+      ui.imagePreviewWrap.classList.remove("hidden");
+      if (ui.imageThumb.src !== previewSrc) {
+        ui.imageThumb.src = previewSrc;
+      }
+    } else {
+      ui.imagePreviewWrap.classList.add("hidden");
+    }
 
     if (session.context) {
       ui.contextBox.classList.remove("hidden");
@@ -1689,14 +2027,20 @@
     session.messages.forEach((m) => {
       if (m.role === "user") {
         parts.push(`<div class="nr-msg"><div class="nr-msg-user">${escapeHtml(m.content)}</div></div>`);
-      } else {
+      } else if (m.content) {
         parts.push(`<div class="nr-msg nr-md">${renderMarkdown(m.content)}</div>`);
       }
     });
 
     if (explainState.streaming) {
+      const elapsedSec = Math.round(explainState.waitingElapsed || 0);
+      const label = explainState.receivedFirstDelta
+        ? "正在流式输出…"
+        : elapsedSec >= 3
+        ? `深度思考中，请稍候… (${elapsedSec}s)`
+        : "正在连接与思考…";
       parts.push(
-        `<div class="nr-streaming-indicator"><span class="nr-dot-pulse"></span><span>正在流式输出…</span></div>`
+        `<div class="nr-streaming-indicator"><span class="nr-dot-pulse"></span><span class="nr-streaming-label">${label}</span></div>`
       );
     }
 
@@ -1705,70 +2049,151 @@
     }
 
     ui.drawerBody.innerHTML = parts.join("\n");
-    ui.drawerBody.scrollTop = ui.drawerBody.scrollHeight;
+    if (forceScroll || wasNearBottom) {
+      ui.drawerBody.scrollTop = ui.drawerBody.scrollHeight;
+    } else {
+      ui.drawerBody.scrollTop = prevScrollTop;
+    }
     ui.sendBtn.disabled = explainState.streaming;
   }
 
   function streamExplainForSession(session, followUpQuestion = "") {
     stopExplainStream();
     explainState.streaming = true;
+    explainState.waitingElapsed = 0;
+    explainState.receivedFirstDelta = false;
     session.error = "";
 
-    const historyForApi = session.messages.map((m) => ({ role: m.role, content: m.content }));
+    // Filter out any empty placeholder messages from previous failed turns
+    const historyForApi = session.messages
+      .filter((m) => (m.content || "").trim().length > 0)
+      .map((m) => ({ role: m.role, content: m.content }));
     if (followUpQuestion) {
       session.messages.push({ role: "user", content: followUpQuestion });
     }
 
     const assistantMsg = { role: "assistant", content: "" };
     session.messages.push(assistantMsg);
-    renderActiveExplainSession();
+    renderActiveExplainSession(true);
 
-    const port = chrome.runtime.connect({ name: "neon-explain-stream" });
+    const isImage = session.kind === "image";
+    const port = chrome.runtime.connect({
+      name: isImage ? "neon-explain-image-stream" : "neon-explain-stream",
+    });
     explainState.port = port;
+    let finished = false;
+
+    const clearPing = () => {
+      if (explainState.pingTimer) {
+        clearInterval(explainState.pingTimer);
+        explainState.pingTimer = null;
+      }
+    };
+
+    // Bidirectional keep-alive every 15s so Chrome MV3 Service Worker never hits 30s idle timeout
+    explainState.pingTimer = setInterval(() => {
+      if (explainState.port !== port || finished) {
+        clearPing();
+        return;
+      }
+      try {
+        port.postMessage({ type: "PING" });
+      } catch {
+        clearPing();
+      }
+    }, 15000);
 
     port.onMessage.addListener((msg) => {
       if (explainState.port !== port) return;
-      if (msg.event === "delta" && msg.data?.text) {
+      if (msg.event === "meta") {
+        if (isImage && msg.data?.imageId) {
+          session.imageId = msg.data.imageId;
+        }
+      } else if (msg.event === "ping") {
+        explainState.waitingElapsed = Number(msg.data?.elapsed || 0);
+        updateStreamingStatusText();
+      } else if (msg.event === "delta" && msg.data?.text) {
+        explainState.receivedFirstDelta = true;
         assistantMsg.content += msg.data.text;
         renderActiveExplainSession();
       } else if (msg.event === "done") {
+        finished = true;
+        clearPing();
+        if (isImage && msg.data?.imageId) {
+          session.imageId = msg.data.imageId;
+        }
         if (!assistantMsg.content && msg.data?.fullText) {
           assistantMsg.content = msg.data.fullText;
+        }
+        if (!assistantMsg.content.trim()) {
+          const idx = session.messages.indexOf(assistantMsg);
+          if (idx !== -1) session.messages.splice(idx, 1);
+          session.error = "模型未返回有效文本内容，请点击右上角「重讲」或重新追问。";
         }
         session.duration = msg.data?.duration || "";
         explainState.streaming = false;
         explainState.port = null;
         renderActiveExplainSession();
       } else if (msg.event === "error") {
-        session.error = msg.data?.error || "技术要点讲解失败";
-        if (!assistantMsg.content) {
-          session.messages.pop();
+        finished = true;
+        clearPing();
+        session.error = msg.data?.error || (isImage ? "图片讲解失败" : "技术要点讲解失败");
+        if (!assistantMsg.content.trim()) {
+          const idx = session.messages.indexOf(assistantMsg);
+          if (idx !== -1) session.messages.splice(idx, 1);
         }
         explainState.streaming = false;
         explainState.port = null;
-        renderActiveExplainSession();
+        renderActiveExplainSession(true);
       }
     });
 
     port.onDisconnect.addListener(() => {
       if (explainState.port === port) {
+        clearPing();
         explainState.streaming = false;
         explainState.port = null;
-        renderActiveExplainSession();
+        if (!finished) {
+          if (!assistantMsg.content.trim()) {
+            const idx = session.messages.indexOf(assistantMsg);
+            if (idx !== -1) session.messages.splice(idx, 1);
+            session.error = "连接意外中断，未收到回复，请点击右上角「重讲」或重新发送追问。";
+          } else {
+            session.error = "流式连接意外中断，以上回复可能不完整。";
+          }
+        }
+        renderActiveExplainSession(true);
       }
     });
 
+    const payload = isImage
+      ? {
+          imageId: session.imageId || "",
+          imageDataUrl: session.imageId ? "" : session.imageDataUrl || "",
+          imageUrl: session.imageId ? "" : session.imageUrl || "",
+          fallbackImageDataUrl: session.imageId ? "" : session.fallbackImageDataUrl || "",
+          title: session.term,
+          caption: session.caption || "",
+          context: session.context,
+          pageTitle: session.pageTitle,
+          pageUrl: session.pageUrl,
+          model: session.model,
+          history: historyForApi,
+          question: followUpQuestion,
+        }
+      : {
+          term: session.term,
+          context: session.context,
+          pageTitle: session.pageTitle,
+          pageUrl: session.pageUrl,
+          model: session.model,
+          history: historyForApi,
+          question: followUpQuestion,
+        };
+
     port.postMessage({
       type: "START",
-      payload: {
-        term: session.term,
-        context: session.context,
-        pageTitle: session.pageTitle,
-        pageUrl: session.pageUrl,
-        model: session.model,
-        history: historyForApi,
-        question: followUpQuestion,
-      },
+      payload,
     });
   }
 
@@ -1781,6 +2206,7 @@
     }
 
     const session = {
+      kind: "text",
       term: captured.term.slice(0, 180),
       context: captured.context,
       anchorRect: captured.anchorRect,
@@ -1799,6 +2225,255 @@
     openDrawer(captured.anchorRect);
     syncFloatingPill();
     streamExplainForSession(session, "");
+  }
+
+  function findTargetImageElement(srcUrl) {
+    if (lastContextImageEl && lastContextImageEl.isConnected) {
+      const curSrc = lastContextImageEl.currentSrc || lastContextImageEl.src || "";
+      if (!srcUrl || curSrc === srcUrl || lastContextImageEl.src === srcUrl) {
+        return lastContextImageEl;
+      }
+    }
+    if (srcUrl) {
+      const imgs = Array.from(document.querySelectorAll("img"));
+      const matches = imgs.filter((img) => img.currentSrc === srcUrl || img.src === srcUrl);
+      if (matches.length === 1) return matches[0];
+      if (matches.length > 1 && lastContextPoint) {
+        matches.sort((a, b) => {
+          const ra = a.getBoundingClientRect();
+          const rb = b.getBoundingClientRect();
+          const da = Math.hypot(ra.left + ra.width / 2 - lastContextPoint.x, ra.top + ra.height / 2 - lastContextPoint.y);
+          const db = Math.hypot(rb.left + rb.width / 2 - lastContextPoint.x, rb.top + rb.height / 2 - lastContextPoint.y);
+          return da - db;
+        });
+        return matches[0];
+      }
+    }
+    return lastContextImageEl && lastContextImageEl.isConnected ? lastContextImageEl : null;
+  }
+
+  async function startImageExplainSession({
+    title,
+    caption = "",
+    context = "",
+    anchorRect = null,
+    imageDataUrl = "",
+    imageUrl = "",
+    fallbackImageDataUrl = "",
+    previewUrl = "",
+  }) {
+    await loadSettings();
+    const cleanTitle = (title || caption || "网页图片解析").trim().slice(0, 120);
+    const session = {
+      kind: "image",
+      term: cleanTitle,
+      caption,
+      context,
+      anchorRect,
+      pageTitle: document.title || "",
+      pageUrl: window.location.href,
+      imageId: "",
+      imageDataUrl,
+      imageUrl,
+      fallbackImageDataUrl,
+      previewUrl: previewUrl || imageDataUrl || fallbackImageDataUrl || imageUrl,
+      model: state.settings.explainModel || "gemini-4-neon-medium",
+      messages: [],
+      duration: "",
+      error: "",
+    };
+
+    explainState.sessions.unshift(session);
+    if (explainState.sessions.length > 10) explainState.sessions.pop();
+    explainState.activeIndex = 0;
+
+    openDrawer(anchorRect);
+    syncFloatingPill();
+    streamExplainForSession(session, "");
+  }
+
+  async function triggerExplainImage(srcUrl) {
+    const imgEl = findTargetImageElement(srcUrl);
+    const effectiveUrl = (srcUrl || imgEl?.currentSrc || imgEl?.src || "").trim();
+    const rect = imgEl ? cloneRect(imgEl.getBoundingClientRect()) : null;
+    const caption = extractCaptionForImage(imgEl);
+    const context = extractContextAroundElement(imgEl);
+
+    let imageDataUrl = "";
+    let fallbackImageDataUrl = "";
+
+    // 1. If src is already a raster data URL, use directly
+    if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(effectiveUrl)) {
+      imageDataUrl = effectiveUrl;
+    }
+
+    // 2. Try clean canvas export (works for same-origin / CORS images and rasterizes inline/img SVGs)
+    if (!imageDataUrl && imgEl) {
+      imageDataUrl = exportImageElToDataUrl(imgEl, 1600);
+    }
+
+    // 3. If cross-origin tainted canvas, also grab a visible crop as preview & auth/SVG fallback
+    if (!imageDataUrl && rect && rect.width >= 16 && rect.height >= 16) {
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 800;
+      const clipped = {
+        left: Math.max(0, rect.left),
+        top: Math.max(0, rect.top),
+        right: Math.min(vw, rect.right),
+        bottom: Math.min(vh, rect.bottom),
+      };
+      clipped.width = clipped.right - clipped.left;
+      clipped.height = clipped.bottom - clipped.top;
+      if (clipped.width >= 16 && clipped.height >= 16) {
+        try {
+          fallbackImageDataUrl = await captureViewportCrop(clipped);
+        } catch {}
+      }
+    }
+
+    if (!imageDataUrl && !effectiveUrl && !fallbackImageDataUrl) {
+      showToast("未能获取到该图片，可尝试「框选图片 / 图表」功能。");
+      return;
+    }
+
+    let fallbackTitle = "图片解析";
+    if (!caption && effectiveUrl && /^https?:\/\//i.test(effectiveUrl)) {
+      try {
+        const pathname = new URL(effectiveUrl).pathname;
+        const base = decodeURIComponent(pathname.split("/").pop() || "").trim();
+        if (base && base.length <= 64) fallbackTitle = base;
+      } catch {}
+    }
+
+    await startImageExplainSession({
+      title: caption || fallbackTitle,
+      caption,
+      context,
+      anchorRect: rect,
+      imageDataUrl,
+      imageUrl: /^https?:\/\//i.test(effectiveUrl) ? effectiveUrl : "",
+      fallbackImageDataUrl,
+      previewUrl: imageDataUrl || fallbackImageDataUrl || effectiveUrl,
+    });
+  }
+
+  // =========================================================================
+  // 8.5. Interactive Region Capture Overlay (Supports SVG / Canvas / Charts)
+  // =========================================================================
+  const captureState = {
+    active: false,
+    dragging: false,
+    startX: 0,
+    startY: 0,
+    cleanup: null,
+  };
+
+  function cancelRegionCapture() {
+    if (!captureState.active) return;
+    captureState.active = false;
+    captureState.dragging = false;
+    if (ui.captureOverlay) ui.captureOverlay.classList.add("hidden");
+    if (ui.captureBox) ui.captureBox.style.display = "none";
+    if (captureState.cleanup) {
+      captureState.cleanup();
+      captureState.cleanup = null;
+    }
+  }
+
+  function startRegionCapture() {
+    ensureShadowUI();
+    if (captureState.active) {
+      cancelRegionCapture();
+      return;
+    }
+
+    captureState.active = true;
+    captureState.dragging = false;
+    ui.captureBox.style.display = "none";
+    ui.captureOverlay.classList.remove("hidden");
+
+    const onMouseDown = (e) => {
+      if (e.button !== 0) {
+        e.preventDefault();
+        cancelRegionCapture();
+        return;
+      }
+      e.preventDefault();
+      captureState.dragging = true;
+      captureState.startX = e.clientX;
+      captureState.startY = e.clientY;
+      ui.captureBox.style.display = "block";
+      ui.captureBox.style.left = `${e.clientX}px`;
+      ui.captureBox.style.top = `${e.clientY}px`;
+      ui.captureBox.style.width = "0px";
+      ui.captureBox.style.height = "0px";
+      ui.captureSize.textContent = "0 × 0";
+    };
+
+    const onMouseMove = (e) => {
+      if (!captureState.dragging) return;
+      const x = Math.min(captureState.startX, e.clientX);
+      const y = Math.min(captureState.startY, e.clientY);
+      const w = Math.abs(e.clientX - captureState.startX);
+      const h = Math.abs(e.clientY - captureState.startY);
+      ui.captureBox.style.left = `${x}px`;
+      ui.captureBox.style.top = `${y}px`;
+      ui.captureBox.style.width = `${w}px`;
+      ui.captureBox.style.height = `${h}px`;
+      ui.captureSize.textContent = `${Math.round(w)} × ${Math.round(h)}`;
+    };
+
+    const onMouseUp = async (e) => {
+      if (!captureState.dragging) return;
+      const x = Math.min(captureState.startX, e.clientX);
+      const y = Math.min(captureState.startY, e.clientY);
+      const w = Math.abs(e.clientX - captureState.startX);
+      const h = Math.abs(e.clientY - captureState.startY);
+      cancelRegionCapture();
+
+      if (w < 16 || h < 16) {
+        showToast("框选区域太小，请拖拽框选完整图片或图表。");
+        return;
+      }
+
+      const rect = { left: x, top: y, right: x + w, bottom: y + h, width: w, height: h };
+      try {
+        const croppedDataUrl = await captureViewportCrop(rect);
+        // Sample underlying DOM element near box center to grab nearby figure caption & context
+        const els = document.elementsFromPoint(x + w / 2, y + h / 2);
+        const targetEl = els.find((el) => el.id !== "neon-reader-shadow-host" && !el.closest("#neon-reader-shadow-host"));
+        const caption = extractCaptionForImage(targetEl?.closest?.("figure")?.querySelector("img") || targetEl);
+        const context = extractContextAroundElement(targetEl);
+
+        await startImageExplainSession({
+          title: caption || "框选图表解析",
+          caption,
+          context,
+          anchorRect: rect,
+          imageDataUrl: croppedDataUrl,
+          previewUrl: croppedDataUrl,
+        });
+      } catch (err) {
+        showToast(`框选截屏失败：${err?.message || err}`);
+      }
+    };
+
+    const onContextMenu = (e) => {
+      e.preventDefault();
+      cancelRegionCapture();
+    };
+
+    ui.captureOverlay.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("mousemove", onMouseMove, true);
+    window.addEventListener("mouseup", onMouseUp, true);
+    ui.captureOverlay.addEventListener("contextmenu", onContextMenu);
+
+    captureState.cleanup = () => {
+      ui.captureOverlay.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("mousemove", onMouseMove, true);
+      window.removeEventListener("mouseup", onMouseUp, true);
+      ui.captureOverlay.removeEventListener("contextmenu", onContextMenu);
+    };
   }
 
   // =========================================================================
@@ -1831,6 +2506,16 @@
       }
       if (msg.type === "EXPLAIN_SELECTION") {
         await triggerExplainSelection(msg.term || "");
+        sendResponse({ ok: true });
+        return;
+      }
+      if (msg.type === "EXPLAIN_IMAGE") {
+        await triggerExplainImage(msg.srcUrl || "");
+        sendResponse({ ok: true });
+        return;
+      }
+      if (msg.type === "START_REGION_CAPTURE") {
+        startRegionCapture();
         sendResponse({ ok: true });
         return;
       }

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Neon Reader — Gemini Neon 翻译与技术要点讲解",
-  "version": "1.0.0",
-  "description": "使用本机 Gemini 4 Neon 进行英文文章主动双语翻译（一键切换原文/双语/译文）与划词右键技术要点深度讲解。",
+  "version": "1.1.0",
+  "description": "使用本机 Gemini 4 Neon 进行英文文章主动双语翻译（一键切换原文/双语/译文）、划词右键技术要点深度讲解、以及网页图片与框选图表多模态讲解。",
   "permissions": [
     "contextMenus",
     "activeTab",
@@ -11,7 +11,9 @@
   ],
   "host_permissions": [
     "http://127.0.0.1/*",
-    "http://localhost/*"
+    "http://localhost/*",
+    "http://*/*",
+    "https://*/*"
   ],
   "background": {
     "service_worker": "background.js"

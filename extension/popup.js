@@ -6,6 +6,7 @@ const els = {
   progressBar: document.getElementById("progressBar"),
   progressText: document.getElementById("progressText"),
   btnCancel: document.getElementById("btnCancel"),
+  btnCaptureRegion: document.getElementById("btnCaptureRegion"),
   modeButtons: Array.from(document.querySelectorAll(".mode-btn")),
   translateModel: document.getElementById("translateModel"),
   explainModel: document.getElementById("explainModel"),
@@ -134,6 +135,16 @@ els.btnCancel.addEventListener("click", async () => {
   const res = await relay({ type: "CANCEL_TRANSLATION" });
   if (res?.ok && res.state) {
     renderPageState(res.state);
+  }
+});
+
+els.btnCaptureRegion.addEventListener("click", async () => {
+  showError("");
+  const res = await relay({ type: "START_REGION_CAPTURE" });
+  if (res?.ok) {
+    window.close();
+  } else if (res?.error) {
+    showError(res.error);
   }
 });
 

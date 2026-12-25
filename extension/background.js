@@ -6,6 +6,8 @@ const DEFAULT_SETTINGS = {
 };
 
 const MENU_EXPLAIN_ID = "neon-explain-term";
+const MENU_EXPLAIN_IMAGE_ID = "neon-explain-image";
+const MENU_CAPTURE_REGION_ID = "neon-capture-region";
 const MENU_TRANSLATE_ID = "neon-toggle-translate";
 
 async function getSettings() {
@@ -32,6 +34,16 @@ function setupContextMenus() {
       id: MENU_EXPLAIN_ID,
       title: '✨ 用 Gemini Neon 讲解「%s」技术要点',
       contexts: ["selection"],
+    });
+    chrome.contextMenus.create({
+      id: MENU_EXPLAIN_IMAGE_ID,
+      title: "🖼️ 用 Gemini Neon 讲解这张图",
+      contexts: ["image"],
+    });
+    chrome.contextMenus.create({
+      id: MENU_CAPTURE_REGION_ID,
+      title: "✂️ 框选图片 / 图表让 Neon 讲解",
+      contexts: ["page", "image"],
     });
     chrome.contextMenus.create({
       id: MENU_TRANSLATE_ID,
@@ -79,6 +91,13 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     const term = (info.selectionText || "").trim();
     if (!term) return;
     await sendToTab(tab.id, { type: "EXPLAIN_SELECTION", term });
+  } else if (info.menuItemId === MENU_EXPLAIN_IMAGE_ID) {
+    await sendToTab(tab.id, {
+      type: "EXPLAIN_IMAGE",
+      srcUrl: info.srcUrl || "",
+    });
+  } else if (info.menuItemId === MENU_CAPTURE_REGION_ID) {
+    await sendToTab(tab.id, { type: "START_REGION_CAPTURE" });
   } else if (info.menuItemId === MENU_TRANSLATE_ID) {
     await sendToTab(tab.id, { type: "TOGGLE_OR_TRANSLATE" });
   }
@@ -93,7 +112,7 @@ chrome.commands.onCommand.addListener(async (command) => {
   }
 });
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     if (msg.type === "GET_SETTINGS") {
       sendResponse({ ok: true, settings: await getSettings() });
@@ -102,6 +121,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg.type === "SAVE_SETTINGS") {
       const settings = await saveSettings(msg.patch || {});
       sendResponse({ ok: true, settings });
+      return;
+    }
+    if (msg.type === "CAPTURE_VISIBLE_TAB") {
+      try {
+        const winId = sender?.tab?.windowId ?? undefined;
+        const dataUrl = await chrome.tabs.captureVisibleTab(winId, { format: "png" });
+        sendResponse({ ok: true, dataUrl });
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || "截屏失败，请确认当前页面支持截屏权限。" });
+      }
       return;
     }
     if (msg.type === "CHECK_HEALTH") {
@@ -150,9 +179,23 @@ async function streamSSEToPort(port, endpoint, payload) {
   const baseUrl = settings.bridgeUrl.replace(/\/+$/, "");
   const controller = new AbortController();
   let closed = false;
+  let sawTerminalEvent = false;
+
+  // Keep MV3 Service Worker alive while waiting on long-running LLM thinking/streaming
+  const keepAliveTimer = setInterval(() => {
+    if (closed) return;
+    try {
+      chrome.runtime.getPlatformInfo(() => {});
+    } catch {}
+  }, 15000);
+
+  const cleanup = () => {
+    clearInterval(keepAliveTimer);
+  };
 
   const abort = () => {
     closed = true;
+    cleanup();
     try {
       controller.abort();
     } catch {}
@@ -160,15 +203,44 @@ async function streamSSEToPort(port, endpoint, payload) {
 
   port.onDisconnect.addListener(abort);
   port.onMessage.addListener((m) => {
-    if (m && m.type === "CANCEL") abort();
+    if (!m) return;
+    if (m.type === "CANCEL") {
+      abort();
+    } else if (m.type === "PING") {
+      safePost({ event: "pong", data: { ts: Date.now() } });
+    }
   });
 
   const safePost = (obj) => {
     if (closed) return;
+    if (obj && (obj.event === "done" || obj.event === "error")) {
+      sawTerminalEvent = true;
+    }
     try {
       port.postMessage(obj);
     } catch {
       abort();
+    }
+  };
+
+  const emitBlock = (block) => {
+    if (!block || !block.trim()) return;
+    let eventName = "message";
+    const dataLines = [];
+    for (const rawLine of block.split(/\r?\n/)) {
+      if (rawLine.startsWith("event:")) {
+        eventName = rawLine.slice(6).trim();
+      } else if (rawLine.startsWith("data:")) {
+        dataLines.push(rawLine.slice(5).trim());
+      }
+    }
+    if (dataLines.length > 0) {
+      const rawData = dataLines.join("\n");
+      try {
+        safePost({ event: eventName, data: JSON.parse(rawData) });
+      } catch {
+        safePost({ event: eventName, data: { raw: rawData } });
+      }
     }
   };
 
@@ -200,28 +272,21 @@ async function streamSSEToPort(port, endpoint, payload) {
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
 
-      let sepIdx;
-      while ((sepIdx = buffer.indexOf("\n\n")) !== -1) {
-        const block = buffer.slice(0, sepIdx);
-        buffer = buffer.slice(sepIdx + 2);
+      let match;
+      while ((match = /\r?\n\r?\n/.exec(buffer)) !== null) {
+        const block = buffer.slice(0, match.index);
+        buffer = buffer.slice(match.index + match[0].length);
+        emitBlock(block);
+      }
+    }
 
-        let eventName = "message";
-        const dataLines = [];
-        for (const rawLine of block.split(/\r?\n/)) {
-          if (rawLine.startsWith("event:")) {
-            eventName = rawLine.slice(6).trim();
-          } else if (rawLine.startsWith("data:")) {
-            dataLines.push(rawLine.slice(5).trim());
-          }
-        }
-        if (dataLines.length > 0) {
-          const rawData = dataLines.join("\n");
-          try {
-            safePost({ event: eventName, data: JSON.parse(rawData) });
-          } catch {
-            safePost({ event: eventName, data: { raw: rawData } });
-          }
-        }
+    if (!closed) {
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        emitBlock(buffer);
+      }
+      if (!sawTerminalEvent) {
+        safePost({ event: "error", data: { error: "本地桥接服务流意外中断，未收到完成信号，请重试。" } });
       }
     }
   } catch (err) {
@@ -233,6 +298,7 @@ async function streamSSEToPort(port, endpoint, payload) {
       safePost({ event: "error", data: { error: msg } });
     }
   } finally {
+    cleanup();
     if (!closed) {
       try {
         port.disconnect();
@@ -242,8 +308,13 @@ async function streamSSEToPort(port, endpoint, payload) {
 }
 
 chrome.runtime.onConnect.addListener((port) => {
-  if (port.name === "neon-translate-stream" || port.name === "neon-explain-stream") {
-    const endpoint = port.name === "neon-translate-stream" ? "/api/translate-stream" : "/api/explain";
+  const endpointMap = {
+    "neon-translate-stream": "/api/translate-stream",
+    "neon-explain-stream": "/api/explain",
+    "neon-explain-image-stream": "/api/explain-image",
+  };
+  const endpoint = endpointMap[port.name];
+  if (endpoint) {
     let started = false;
     port.onMessage.addListener((msg) => {
       if (!started && msg && msg.type === "START") {
